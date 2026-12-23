@@ -29,6 +29,8 @@ Play, pause, seek and speed are shared, and it starts when everyone is ready.
 - ⏳ **Buffering or connection lost?** The room waits for whoever got stuck.
 - 📺 **Next episode** starts once everyone has it open.
 - 🔌 **Reconnects** by itself.
+- 🎯 **Different copy?** Ignore the file name and set an offset for a longer or
+  shorter intro.
 - 🎛️ **Room settings** to turn each kind of waiting on or off.
 - 🪶 **Small.** One script for mpv, one Python file for the server.
 
@@ -144,6 +146,19 @@ a VPN such as ZeroTier, Tailscale or WireGuard.
 
 Rooms are created when someone joins and are kept in memory only. An empty room
 remembers its position for an hour.
+
+### Updating
+
+Download the server file again and restart it. New features often need the new
+version on the server as well as in mpv, and the menu leaves out *Room settings* if
+the server is too old for them.
+
+```sh
+curl -fLO https://raw.githubusercontent.com/Soratz/MPVSync/main/server/mpvsync_server.py
+```
+
+To update the addon, run `install.bat` again or replace `mpvsync.lua`, then restart
+mpv. GitHub can take a few minutes to offer a new version.
 
 ## 🧩 Scripting
 

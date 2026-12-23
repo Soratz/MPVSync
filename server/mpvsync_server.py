@@ -28,7 +28,7 @@ import ssl
 import time
 from collections import deque
 
-VERSION = "1.0.7"         # set by .githooks/pre-commit
+VERSION = "1.0.8"         # set by .githooks/pre-commit
 
 POLL_SECONDS = 25        # how long /poll waits before it answers "nothing new"
 LOST_AFTER = 10          # clients send a heartbeat every 5 s
