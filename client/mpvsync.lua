@@ -665,7 +665,20 @@ end
 
 ------------------------------------------------------------------ controls
 
-local function ask(prompt, default, callback)
+-- mpv shows prompts at the bottom left and only lets scripts change the distance
+-- from the bottom, so this returns the distance that puts one at the top left.
+-- mpv versions that don't know these options keep it at the bottom.
+local function at_top()
+    local height, font_size = 720, 24   -- a scaled OSD is always 720 units high
+    local osc = mp.get_property_native("user-data/osc/margins") or {}
+    local top = height * (osc.t or 0) + mp.get_property_number("osd-margin-y", 16)
+    return {
+        scale_with_window = "yes", font_size = font_size,
+        margin_y = math.max(0, math.floor(height * (1 - (osc.b or 0)) - top - font_size)),
+    }
+end
+
+local function ask(prompt, default, callback, placement)
     if not has_input then
         toast("This needs mpv 0.38 or newer. Use script-opts/mpvsync.conf instead.", "error")
         return
@@ -673,6 +686,7 @@ local function ask(prompt, default, callback)
     input.get({
         prompt = prompt, default_text = default,
         cursor_position = default and #default + 1 or nil,
+        console_opt_overrides = placement,
         submit = function(text)
             input.terminate()
             -- Opening the next prompt from inside this callback would close it.
@@ -721,7 +735,7 @@ function ask_password()
         if password == "" then return end
         opts.password = password
         join()
-    end)
+    end, at_top())
 end
 
 local function join_dialog()
@@ -732,9 +746,9 @@ local function join_dialog()
             ask("Your name: ", opts.name, function(name)
                 opts.name = name
                 join()
-            end)
-        end)
-    end)
+            end, at_top())
+        end, at_top())
+    end, at_top())
 end
 
 local function require_room(action)
