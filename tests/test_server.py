@@ -272,7 +272,7 @@ class RoomTest(unittest.TestCase):
             for j in junk:
                 data = dict.fromkeys(
                     ["pos", "at", "speed", "file", "ready", "gate", "text", "buffering",
-                     "name", "on"], j)
+                     "name", "on", "id"], j)
                 for d in (data, dict(data, file={"name": j, "duration": j, "size": j})):
                     try:
                         handler(self.room, self.a, d, 1)
@@ -375,6 +375,33 @@ class HttpTest(unittest.IsolatedAsyncioTestCase):
         self.server.sweep(seen + srv.LOST_TIMEOUT + 1)
         self.assertEqual(len(room.users), 1)
         self.assertTrue(room.paused)               # doesn't start by surprise
+
+    async def test_bookmarks(self):
+        a, b = (await self.join("A"))["token"], (await self.join("B"))["token"]
+
+        async def act(token, **data):
+            return await self.post("/action", dict(data, token=token))
+        self.assertEqual((await act(a, type="bookmark", pos=5, text="no video"))[0], 400)
+        await act(a, type="file", file=video())
+        await act(b, type="file", file=video("Other.mkv", 99))
+        self.assertEqual((await act(a, type="bookmark", pos=None, text="x"))[0], 400)
+        await act(a, type="bookmark", pos=75.5, text=" iyi sahne ğ ")
+        await act(b, type="bookmark", pos=3)
+        _, reply = await act(a, type="status")
+        self.assertEqual((reply["bookmarks"], reply["events"][-2]["text"], reply["events"][-1]["text"]),
+                         (2, "bookmarked 1:15: iyi sahne ğ", "bookmarked 0:03"))
+        _, reply = await self.post("/bookmarks", {"token": b})
+        self.assertEqual(reply["bookmarks"], [
+            {"id": 2, "pos": 3.0, "text": "", "name": "B", "file": "Other.mkv"},
+            {"id": 1, "pos": 75.5, "text": "iyi sahne ğ", "name": "A", "file": "Movie.mkv"}])
+        for wrong in (99, None, [], "1"):
+            await act(b, type="delete_bookmark", id=wrong)
+        _, reply = await act(b, type="delete_bookmark", id=1)
+        self.assertEqual(reply["bookmarks"], 1)
+        self.assertEqual((await self.post("/bookmarks", {"token": "x"}))[0], 404)
+        for _ in range(srv.MAX_BOOKMARKS):
+            status, _ = await act(a, type="bookmark", pos=1)
+        self.assertEqual(status, 403)
 
     async def test_listing_rooms(self):
         self.assertEqual((await self.post("/rooms", {"password": "no"}))[0], 401)

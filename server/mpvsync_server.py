@@ -12,8 +12,9 @@ Clients send JSON over HTTP:
     POST /action  play, pause, seek, ready, chat, ...
     POST /poll    wait until the room changes (long poll)
     POST /rooms   list the rooms
+    POST /bookmarks  list the bookmarks in the room
 
-Every reply but the list is a full snapshot of the room, so a client that misses an update
+Every reply but the lists is a full snapshot of the room, so a client that misses an update
 only has to ask again.
 """
 
@@ -29,7 +30,7 @@ import ssl
 import time
 from collections import deque
 
-VERSION = "1.0.11"         # set by .githooks/pre-commit
+VERSION = "1.0.12"         # set by .githooks/pre-commit
 
 POLL_SECONDS = 25        # how long /poll waits before it answers "nothing new"
 LOST_AFTER = 10          # clients send a heartbeat every 5 s
@@ -43,6 +44,7 @@ MAX_ROOMS = 1000
 MAX_LISTED = 200
 MAX_USERS = 50
 MAX_EVENTS = 50
+MAX_BOOKMARKS = 200
 
 log = logging.getLogger("mpvsync")
 
@@ -154,6 +156,8 @@ class Room:
         self.carry = set()            # users watching when the video changed
         self.events = deque(maxlen=MAX_EVENTS)
         self.next_event = 1
+        self.bookmarks = []           # they go when the room goes
+        self.next_bookmark = 1
         self.empty_since = now
         self.changed = asyncio.Event()
 
@@ -514,6 +518,26 @@ class Room:
         if message:
             self.say(user, "chat", message)
 
+    def add_bookmark(self, user, data, now):
+        pos = number(data.get("pos"), 0, 1e7)
+        if pos is None or user.file is None:
+            raise ApiError(400, "A bookmark needs an open video")
+        if len(self.bookmarks) >= MAX_BOOKMARKS:
+            raise ApiError(403, "This room has too many bookmarks")
+        comment = text(data.get("text"), 200)
+        self.bookmarks.append({
+            "id": self.next_bookmark, "pos": pos, "text": comment, "name": user.name,
+            "file": (self.file if user.match else user.file)["name"]})
+        self.next_bookmark += 1
+        self.say(user, "info", "bookmarked " + clock(pos) + (comment and ": " + comment))
+
+    def delete_bookmark(self, user, data, now):
+        for bookmark in self.bookmarks:
+            if bookmark["id"] == data.get("id"):
+                self.bookmarks.remove(bookmark)
+                self.say(user, "info", "deleted the bookmark at " + clock(bookmark["pos"]))
+                return
+
     def status(self, user, data, now):
         """Heartbeat. Only wakes the other clients if buffering changed."""
         user.pos = number(data.get("pos"), 0, 1e7)
@@ -535,6 +559,7 @@ class Room:
         "use_mine": use_mine, "ready": set_ready, "gate": set_gate,
         "setting": set_setting, "rename": rename,
         "chat": chat, "status": status,
+        "bookmark": add_bookmark, "delete_bookmark": delete_bookmark,
     }
 
     def snapshot(self, user, now):
@@ -554,6 +579,7 @@ class Room:
                 "waiting": self.waiting,
             },
             "settings": {name: getattr(self, name) for name in self.SETTINGS},
+            "bookmarks": len(self.bookmarks),
             "file": self.file,
             "users": [{
                 "id": u.id, "name": u.name, "ready": u.ready, "match": u.match,
@@ -634,6 +660,10 @@ class Server:
         handler(room, user, data, now)
         return room.snapshot(user, now)
 
+    async def list_bookmarks(self, data):
+        room, _ = self.session(data)
+        return {"bookmarks": sorted(room.bookmarks, key=lambda b: b["pos"])}
+
     async def poll(self, data):
         room, user = self.session(data)
         if data.get("since") == room.version:
@@ -681,7 +711,8 @@ class Server:
         if path == "/" and method == "GET":
             return 200, {"mpvsync": VERSION}
         handler = {"/join": self.join, "/action": self.action,
-                   "/poll": self.poll, "/rooms": self.list_rooms}.get(path)
+                   "/poll": self.poll, "/rooms": self.list_rooms,
+                   "/bookmarks": self.list_bookmarks}.get(path)
         if handler is None:
             raise ApiError(404, "Not found")
         if method != "POST":

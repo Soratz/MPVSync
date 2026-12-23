@@ -25,6 +25,7 @@ Play, pause, seek and speed are shared, and it starts when everyone is ready.
   slower, bigger ones by jumping.
 - ✅ **Ready check.** See who is ready and who everyone is waiting for.
 - 💬 **Chat** on top of the video.
+- 🔖 **Bookmarks.** Save a moment with a comment, for everyone in the room.
 - 🏃 **Join late** and land where the others are.
 - ⏳ **Buffering or connection lost?** The room waits for whoever got stuck.
 - 📺 **Next episode** starts once everyone has it open.
@@ -62,11 +63,13 @@ Press play when you're ready. 🍿
 | <kbd>Alt</kbd>+<kbd>c</kbd> | Chat |
 | <kbd>Alt</kbd>+<kbd>p</kbd> | Play without waiting for the others |
 | <kbd>Alt</kbd>+<kbd>u</kbd> | Show or hide the user list |
+| <kbd>Alt</kbd>+<kbd>b</kbd> | Add a bookmark |
+| <kbd>Alt</kbd>+<kbd>Shift</kbd>+<kbd>b</kbd> | Show the bookmarks |
 
 Pause, seek and speed keys work as usual. To use another key for the menu, set
 `menu_key` in `mpvsync.conf`. For the others, add for example
 `F8 script-binding mpvsync/ready` to `input.conf`. The names are `ready`, `chat`,
-`force-play` and `panel`.
+`force-play`, `panel`, `bookmark` and `bookmarks`.
 
 ## 🍿 How it behaves
 
@@ -88,6 +91,18 @@ Pause, seek and speed keys work as usual. To use another key for the menu, set
   See also [my settings](#my-settings).
 - **Privacy.** The server and the room see your chosen name, the file's name,
   length and size, and your position. For streams the title is sent, not the URL.
+
+## 🔖 Bookmarks
+
+A bookmark is a moment in the video with a comment. Click the bookmark button in
+mpv's control bar (or press <kbd>Alt</kbd>+<kbd>b</kbd>), type a comment if you like
+and press Enter. It marks the moment you clicked, however long you type.
+
+Right-click the button to see everyone's bookmarks, or use the menu. Picking one takes
+the whole room there. Type to search the list.
+
+They are kept on the server only as long as the room exists, up to 200 per room.
+`bookmark_button=no` in `mpvsync.conf` removes the button.
 
 ## 🎛️ Room settings
 
@@ -177,12 +192,13 @@ script-message mpvsync-join <room> [name] [server]
 script-message mpvsync-leave
 script-message mpvsync-ready [no]
 script-message mpvsync-chat <text>
+script-message mpvsync-bookmark [text]
 script-message mpvsync-offset <seconds>
 script-message mpvsync-ignore-name [no]
 ```
 
 The `user-data/mpvsync` property holds `status`, `room`, `ready`, `users`,
-`following`, `waiting` and `offset`.
+`following`, `waiting`, `offset` and `bookmarks`.
 
 ## 🏷️ Versions
 

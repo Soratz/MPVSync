@@ -335,6 +335,21 @@ class MpvTest(unittest.TestCase):
         self.until(lambda: not b.get("pause"), "starts later")
         off_by(-4)
 
+    def test_bookmarks(self):
+        a, b = self.pair()
+        a.command("seek", 50, "absolute+exact")
+        self.until(lambda: abs(b.pos - 50) < 0.15, "seek arrives")
+        for text in ("first ğ", "second"):              # none may get lost
+            a.command("script-message", "mpvsync-bookmark", text)
+        self.until(lambda: b.state["bookmarks"] == 2, "the other player knows")
+        b.command("script-message", "mpvsync-offset", "5")
+        self.until(lambda: abs(b.pos - 55) < 0.15, "offset")
+        b.command("script-message", "mpvsync-bookmark")
+        self.until(lambda: a.state["bookmarks"] == 3, "the first player knows")
+        opts = a.get("options/script-opts")
+        self.assertEqual(opts["osc-custom_button_1_mbtn_left_command"],
+                         "script-binding mpvsync/bookmark")
+
     def test_end_of_file_with_keep_open(self):
         a, b = self.pair("--keep-open=yes")
         self.play(a, b)

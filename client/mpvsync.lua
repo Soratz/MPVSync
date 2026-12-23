@@ -8,7 +8,7 @@
 -- open and returns when something in the room changes; another (/action) is made
 -- whenever this user does something. Each reply is a full snapshot of the room.
 
-local VERSION = "1.0.11"   -- set by .githooks/pre-commit
+local VERSION = "1.0.12"   -- set by .githooks/pre-commit
 
 local mp = require "mp"
 local msg = require "mp.msg"
@@ -22,6 +22,7 @@ local opts = {
     password = "",
     autoconnect = false,  -- join at startup (needs server, room and name)
     menu_key = "TAB",
+    bookmark_button = true,   -- button in mpv's control bar
     panel = "auto",       -- user list: auto (while paused), always, never
     notify = true,        -- show who paused, jumped, joined, ...
     notify_seconds = 5,
@@ -60,6 +61,8 @@ local loaded = false      -- a video is open and shows its first frame
 local reported = false    -- the server knows about it
 local want_pause
 local want_speed
+local seen_pause, seen_speed   -- as last reported to, or set by, this script
+local on_pause, on_speed
 local paused_before = false
 local correction = 1      -- factor on the room's speed to fix small differences
 local applied_rev
@@ -220,7 +223,9 @@ local function room_position()
     return pos
 end
 
-local passive = {status = true, chat = true}
+-- Actions that don't affect playback, and those of which every single one counts.
+local passive = {status = true, chat = true, bookmark = true, delete_bookmark = true}
+local keep_all = {chat = true, bookmark = true, delete_bookmark = true}
 
 -- True while the server doesn't know the user's latest action yet. Snapshots
 -- that arrive meanwhile are out of date and must not undo it.
@@ -236,23 +241,36 @@ local function action_pending()
 end
 
 local function set_pause(value)
-    want_pause = value
+    want_pause, seen_pause = value, value
     if mp.get_property_bool("pause") ~= value then
         mp.set_property_bool("pause", value)
     end
 end
 
 local function set_speed(value)
-    want_speed = value
+    want_speed, seen_speed = value, value
     if math.abs(mp.get_property_number("speed", 1) - value) > 0.001 then
         mp.set_property_number("speed", value)
     end
+end
+
+-- mpv reports changes a moment after they happen, and not at all if a property is
+-- back at the last reported value by then. True if the user just changed something
+-- that this script hasn't heard of; it must not be overwritten.
+local function unseen_change()
+    local pause, speed = mp.get_property_bool("pause"), mp.get_property_number("speed", 1)
+    return pause ~= seen_pause and pause ~= want_pause
+        or math.abs(speed - (seen_speed or speed)) > 0.001
+            and math.abs(speed - (want_speed or speed)) > 0.001
+        or mp.get_property_bool("seeking") and not own_seek and not seek_seen
 end
 
 local function jump(pos)
     own_seek = math.max(0, pos)
     mp.commandv("seek", ("%.3f"):format(own_seek), "absolute+exact")
 end
+
+local recheck_timer
 
 -- Make the player do what the room does.
 local function follow_room()
@@ -262,6 +280,15 @@ local function follow_room()
         return
     end
     if action_pending() then return end
+    if unseen_change() then
+        if recheck_timer then recheck_timer:kill() end
+        recheck_timer = mp.add_timeout(0.02, function()
+            on_pause(mp.get_property_bool("pause"))
+            on_speed(mp.get_property_number("speed"))
+            follow_room()
+        end)
+        return
+    end
     local play = snap.play
     local paused = room_paused()
     if not paused and room_position() < 0 then
@@ -281,16 +308,22 @@ local function follow_room()
         local target = math.max(0, room_position())
         if not pos or math.abs(pos - target) > (paused and 0.1 or 0.3) then jump(target) end
     end
-    set_speed(play.speed * correction)
+    -- Only touch what isn't right yet: the user may be changing it this very moment.
+    local speed = play.speed * correction
+    if speed ~= want_speed or speed ~= seen_speed then set_speed(speed) end
     -- With --keep-open mpv pauses itself at the end; leave that alone.
-    if paused or not mp.get_property_bool("eof-reached") then set_pause(paused) end
+    if (paused ~= want_pause or paused ~= seen_pause)
+        and (paused or not mp.get_property_bool("eof-reached")) then
+        set_pause(paused)
+    end
 end
 
 -- Runs twice a second during playback.
 local function correct_drift()
     if not following() or action_pending() or room_paused() or own_seek
         or mp.get_property_bool("pause") or mp.get_property_bool("seeking")
-        or mp.get_property_bool("paused-for-cache") or mp.get_property_bool("eof-reached") then
+        or mp.get_property_bool("paused-for-cache") or mp.get_property_bool("eof-reached")
+        or unseen_change() then
         return
     end
     local pos = mp.get_property_number("time-pos")
@@ -333,6 +366,7 @@ local function publish()
     end
     mp.set_property_native("user-data/mpvsync", {
         status = status, room = snap and snap.room or "", ready = ready, users = total,
+        bookmarks = snap and snap.bookmarks or 0,
         following = following(), offset = opts.offset, waiting = snap ~= nil and snap.play.waiting,
     })
 end
@@ -378,6 +412,7 @@ end
 local function receive(new)
     if snap and new.v < snap.v then return end
     snap = new
+    follow_room()
     for _, event in ipairs(new.events or {}) do
         if event.id > last_event then
             last_event = event.id
@@ -398,7 +433,6 @@ local function receive(new)
     elseif user and user.match then
         warned_file = nil
     end
-    follow_room()
     render()
 end
 
@@ -406,7 +440,7 @@ local function send(action)
     if status ~= "on" then return end
     -- Holding a seek key makes many of these; only the last one matters.
     local last = queue[#queue]
-    if last and last.type == action.type and last.name == action.name and action.type ~= "chat" then
+    if last and last.type == action.type and last.name == action.name and not keep_all[action.type] then
         queue[#queue] = action
     else
         queue[#queue + 1] = action
@@ -430,6 +464,7 @@ function pump()
             pump()
         elseif info and info >= 400 and info < 500 and info ~= 404 then
             msg.error("the server rejected an action: " .. err)
+            if sent.type == "bookmark" then toast("Bookmark not saved: " .. err, "error") end
             pump()
         else
             connection_lost(err)
@@ -518,7 +553,7 @@ local function check_version(version)
     end
 end
 
-local ask_password
+local ask_password, show_button
 
 function connect()
     stop_requests()
@@ -558,6 +593,7 @@ function connect()
             check_version(reply.version)
             status, token, snap = "on", reply.token, nil
             retry_delay, beats, applied_rev = 1, 0, nil
+            show_button()
             reported = false
             if loaded then
                 paused_before = mp.get_property_bool("pause")
@@ -625,7 +661,8 @@ local function user_paused(paused)
     send(with_position({type = "play"}))
 end
 
-mp.observe_property("pause", "bool", function(_, paused)
+function on_pause(paused)
+    seen_pause = paused
     if paused == nil or not following() or paused == want_pause or pause_timer then return end
     -- Frame stepping unpauses for a moment, so look again shortly after.
     pause_timer = mp.add_timeout(0.05, function()
@@ -638,9 +675,11 @@ mp.observe_property("pause", "bool", function(_, paused)
             user_paused(now_paused)
         end
     end)
-end)
+end
+mp.observe_property("pause", "bool", function(_, paused) on_pause(paused) end)
 
-mp.observe_property("speed", "number", function(_, speed)
+function on_speed(speed)
+    seen_speed = speed
     if not speed or not want_speed or not following() then return end
     if math.abs(speed - want_speed) < 0.001 then return end
     -- [ and ] multiply the current speed, which may include our correction.
@@ -648,7 +687,8 @@ mp.observe_property("speed", "number", function(_, speed)
     correction = 1
     set_speed(speed)
     send({type = "speed", speed = speed})
-end)
+end
+mp.observe_property("speed", "number", function(_, speed) on_speed(speed) end)
 
 mp.observe_property("paused-for-cache", "bool", function(_, waiting)
     local value = waiting == true
@@ -683,11 +723,14 @@ local colors = {   -- BGR
     ready = "7FD36B", waiting = "4FB8FF", error = "6B6BFF", chat = "FFD28A", dim = "B0B0B0", text = "FFFFFF",
 }
 
-local function escape(text, limit)
+local function shorten(text, limit)
     -- Cut between characters, not in the middle of one.
-    if limit and #text > limit then
-        text = text:sub(1, limit):gsub("[\194-\244][\128-\191]*$", "") .. "…"
-    end
+    if #text <= limit then return text end
+    return (text:sub(1, limit):gsub("[\194-\244][\128-\191]*$", "")) .. "…"
+end
+
+local function escape(text, limit)
+    if limit then text = shorten(text, limit) end
     -- A zero-width character after "\" keeps libass from seeing an escape sequence.
     return (text:gsub("\\", "\\\226\129\160"):gsub("{", "\\{"):gsub("\n", " "))
 end
@@ -959,6 +1002,142 @@ end
 
 local menu
 
+------------------------------------------------------------------ bookmarks
+
+local function time_text(seconds)
+    seconds = math.floor(math.max(0, seconds))
+    local h, m, s = math.floor(seconds / 3600), math.floor(seconds / 60) % 60, seconds % 60
+    return h > 0 and ("%d:%02d:%02d"):format(h, m, s) or ("%d:%02d"):format(m, s)
+end
+
+local function bookmarks_work()
+    if not loaded or not reported then
+        toast("Open a video first")
+    elseif not snap.bookmarks then
+        toast("This server is too old for bookmarks", "error")
+    else
+        return true
+    end
+end
+
+local function save_bookmark(pos, text)
+    if status ~= "on" then
+        toast("Bookmark not saved: no connection", "error")
+        return
+    end
+    send({type = "bookmark", pos = pos, text = text})
+    toast("Bookmark saved at " .. time_text(pos + opts.offset))
+end
+
+local add_bookmark = require_room(function()
+    if not bookmarks_work() then return end
+    -- The moment the button was pressed, not when the comment is finished.
+    local pos = shared_position()
+    if not pos then return end
+    ask(("Bookmark %s, comment: "):format(time_text(pos + opts.offset)), nil,
+        function(text) save_bookmark(pos, text) end)
+end)
+
+local show_bookmarks
+
+local function pick_bookmark(bookmark, same_video, deleting)
+    if deleting then
+        send({type = "delete_bookmark", id = bookmark.id})
+        toast("Bookmark deleted")
+    elseif same_video then
+        -- Like a seek by the user, so the whole room goes there.
+        mp.commandv("seek", ("%.3f"):format(math.max(0, bookmark.pos + opts.offset)), "absolute+exact")
+    else
+        toast("That bookmark is in another video: " .. bookmark.file, "error")
+    end
+end
+
+local function choose_bookmark(bookmarks, deleting)
+    local user = me()
+    local video = user and (user.match and snap.file and snap.file.name or user.file)
+    local items, others, labels = {}, {}, {}
+    for _, bookmark in ipairs(bookmarks) do
+        local list = bookmark.file == video and items or others
+        list[#list + 1] = bookmark
+    end
+    local here = #items
+    for _, bookmark in ipairs(others) do items[#items + 1] = bookmark end
+    for i, bookmark in ipairs(items) do
+        labels[i] = ("%s  %s (%s)"):format(time_text(bookmark.pos + opts.offset),
+            shorten(bookmark.text, 80), bookmark.name)
+            .. (i > here and "  [" .. shorten(bookmark.file, 40) .. "]" or "")
+    end
+    local extra = {}
+    if deleting then
+        extra[1] = {"Back", function() show_bookmarks() end}
+    else
+        extra[1] = {"Add bookmark", add_bookmark}
+        if #items > 0 then
+            extra[2] = {"Delete a bookmark", function() choose_bookmark(bookmarks, true) end}
+        end
+    end
+    for _, item in ipairs(extra) do labels[#labels + 1] = item[1] end
+    input.select({
+        prompt = deleting and "Delete which one?" or "Go to bookmark (everyone):", items = labels,
+        submit = function(i)
+            mp.add_timeout(0.05, function()
+                if items[i] then
+                    pick_bookmark(items[i], i <= here, deleting)
+                else
+                    extra[i - #items][2]()
+                end
+            end)
+        end,
+    })
+end
+
+show_bookmarks = require_room(function()
+    if not bookmarks_work() then return end
+    if not has_input or not input.select then
+        toast("The list needs mpv 0.39 or newer", "error")
+        return
+    end
+    request("/bookmarks", {token = token}, 10, function(reply, err)
+        if reply then
+            choose_bookmark(reply.bookmarks)
+        else
+            toast("Could not get the bookmarks: " .. err, "error")
+        end
+    end)
+end)
+
+-- Puts a button into the control bar, after the user's own. It stays there, as
+-- mpv can't take one away again. Versions before 0.40 ignore it.
+local has_button = false
+
+function show_button()
+    if has_button or not opts.bookmark_button then return end
+    has_button = true
+    local script_opts = mp.get_property_native("options/script-opts") or {}
+    local taken = {}
+    local path = mp.find_config_file("script-opts/osc.conf")
+    local file = path and io.open(path, "r")
+    if file then
+        for line in file:lines() do
+            local number = line:match("^custom_button_(%d+)_content=%s*%S")
+            if number then taken[tonumber(number)] = true end
+        end
+        file:close()
+    end
+    for key, value in pairs(script_opts) do
+        local number = key:match("^osc%-custom_button_(%d+)_content$")
+        if number then taken[tonumber(number)] = value ~= "" end
+    end
+    local number = 1
+    while taken[number] do number = number + 1 end
+    local key = "osc-custom_button_" .. number .. "_"
+    local binding = "script-binding " .. mp.get_script_name() .. "/"
+    script_opts[key .. "content"] = "{\\p1}m 0 0 l 13 0 13 20 6.5 14 0 20{\\p0}"
+    script_opts[key .. "mbtn_left_command"] = binding .. "bookmark"
+    script_opts[key .. "mbtn_right_command"] = binding .. "bookmarks"
+    mp.set_property_native("options/script-opts", script_opts)
+end
+
 local setting_names = {
     {"gate", "Ready check"},
     {"wait_lost", "Wait for lost connections"},
@@ -1078,6 +1257,10 @@ function menu()
         if status == "on" and user then
             add(user.ready and "I'm not ready" or "I'm ready", toggle_ready)
             add("Chat", say)
+            if snap.bookmarks then
+                add("Add bookmark", add_bookmark)
+                add(("Bookmarks (%d)"):format(snap.bookmarks), show_bookmarks)
+            end
             if room_paused() then add("Play anyway", force_play) end
             if user.file and not user.match then
                 add("Sync anyway", function() send({type = "accept"}) end)
@@ -1109,6 +1292,8 @@ mp.add_key_binding("Alt+r", "ready", toggle_ready)
 mp.add_key_binding("Alt+c", "chat", say)
 mp.add_key_binding("Alt+p", "force-play", force_play)
 mp.add_key_binding("Alt+u", "panel", toggle_panel)
+mp.add_key_binding("Alt+b", "bookmark", add_bookmark)
+mp.add_key_binding("Alt+B", "bookmarks", show_bookmarks)
 
 -- For input.conf and other scripts: script-message mpvsync-join room name server
 mp.register_script_message("mpvsync-join", function(room, name, server)
@@ -1120,6 +1305,10 @@ mp.register_script_message("mpvsync-offset", function(text) set_offset(text or "
 mp.register_script_message("mpvsync-ignore-name", function(value) set_ignore_name(value ~= "no") end)
 mp.register_script_message("mpvsync-chat", require_room(function(text)
     if text and text ~= "" then send({type = "chat", text = text}) end
+end))
+mp.register_script_message("mpvsync-bookmark", require_room(function(text)
+    local pos = shared_position()
+    if bookmarks_work() and pos then save_bookmark(pos, text or "") end
 end))
 mp.register_script_message("mpvsync-ready", require_room(function(value)
     send({type = "ready", ready = value ~= "no"})
