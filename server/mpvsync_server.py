@@ -29,7 +29,7 @@ import ssl
 import time
 from collections import deque
 
-VERSION = "1.0.10"         # set by .githooks/pre-commit
+VERSION = "1.0.11"         # set by .githooks/pre-commit
 
 POLL_SECONDS = 25        # how long /poll waits before it answers "nothing new"
 LOST_AFTER = 10          # clients send a heartbeat every 5 s
@@ -619,7 +619,7 @@ class Server:
                 del self.sessions[token]
             self.sessions[user.token] = (room, user)
             log.info("%s joined %s", user.name, room.name)
-        return dict(room.snapshot(user, now), token=user.token)
+        return dict(room.snapshot(user, now), token=user.token, version=VERSION)
 
     async def action(self, data):
         room, user = self.session(data)

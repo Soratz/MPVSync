@@ -8,7 +8,7 @@
 -- open and returns when something in the room changes; another (/action) is made
 -- whenever this user does something. Each reply is a full snapshot of the room.
 
-local VERSION = "1.0.10"   -- set by .githooks/pre-commit
+local VERSION = "1.0.11"   -- set by .githooks/pre-commit
 
 local mp = require "mp"
 local msg = require "mp.msg"
@@ -49,6 +49,7 @@ local retry_timer
 local retry_delay = 1
 local clock = {}          -- measurements of the server's clock
 local last_event = 0
+local server_version      -- the one the user was told about
 local beats = 0
 local last_reply = 0      -- when the server was last heard from
 local gave_notice = false -- told the user that playback paused because of that
@@ -79,8 +80,9 @@ local render
 
 -------------------------------------------------------------------- helpers
 
-local function toast(text, color)
-    toasts[#toasts + 1] = {text = text, color = color, ends = mp.get_time() + opts.notify_seconds}
+local function toast(text, color, seconds)
+    toasts[#toasts + 1] = {text = text, color = color,
+        ends = mp.get_time() + (seconds or opts.notify_seconds)}
     if #toasts > 8 then table.remove(toasts, 1) end
     render()
 end
@@ -483,11 +485,37 @@ local function disconnect(quiet)
             args = curl_args(opts.server, "/action", {type = "leave", token = token}, 5, true)})
     end
     stop_requests()
-    status, token, snap = "off", nil, nil
+    status, token, snap, server_version = "off", nil, nil, nil
     if correction ~= 1 and want_speed then set_speed(want_speed / correction) end
     correction, applied_rev, warned_file = 1, nil, nil
     if not quiet then toast("Left the room") end
     render()
+end
+
+-- Below 0 if version a is older than b, 0 if they are the same.
+local function compare_versions(a, b)
+    local next_a, next_b = a:gmatch("%d+"), b:gmatch("%d+")
+    while true do
+        local x, y = next_a(), next_b()
+        if not x and not y then return 0 end
+        local difference = tonumber(x or 0) - tonumber(y or 0)
+        if difference ~= 0 then return difference end
+    end
+end
+
+local function check_version(version)
+    -- Servers before 1.0.11 don't say.
+    version = type(version) == "string" and version or ""
+    if version == server_version then return end
+    server_version = version
+    local order = version == "" and 1 or compare_versions(VERSION, version)
+    if order > 0 then
+        toast(("The server has an older version (%s, you have %s). Some things may not work.")
+            :format(version ~= "" and version or "before 1.0.11", VERSION), "waiting", 10)
+    elseif order < 0 then
+        toast(("The server has a newer version (%s, you have %s). Update the addon to get everything.")
+            :format(version, VERSION), "waiting", 10)
+    end
 end
 
 local ask_password
@@ -527,6 +555,7 @@ function connect()
             measure_clock(reply, info)
             if status == "lost" then toast("Reconnected")
             else toast(("Joined “%s” as %s"):format(reply.room, opts.name)) end
+            check_version(reply.version)
             status, token, snap = "on", reply.token, nil
             retry_delay, beats, applied_rev = 1, 0, nil
             reported = false
@@ -631,9 +660,11 @@ mp.observe_property("paused-for-cache", "bool", function(_, waiting)
 end)
 
 mp.add_periodic_timer(0.5, function()
-    if #toasts > 0 and toasts[1].ends < mp.get_time() then
-        table.remove(toasts, 1)
-        render()
+    for i = #toasts, 1, -1 do
+        if toasts[i].ends < mp.get_time() then
+            table.remove(toasts, i)
+            render()
+        end
     end
     pause_if_cut_off()
     if status ~= "on" then return end

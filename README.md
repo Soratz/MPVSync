@@ -186,7 +186,8 @@ The `user-data/mpvsync` property holds `status`, `room`, `ready`, `users`,
 
 ## 🏷️ Versions
 
-The menu and the server's log show the version. A git hook sets it on every commit
+The menu and the server's log show the version. If they differ, the addon says so for
+a few seconds when you join. A git hook sets it on every commit
 to `1.0.<number of commits>`. Turn it on once after cloning:
 
 ```sh

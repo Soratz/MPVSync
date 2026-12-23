@@ -334,6 +334,7 @@ class HttpTest(unittest.IsolatedAsyncioTestCase):
         _, again = await self.post("/join", {
             "room": "R", "name": "A", "password": "pässword", "token": a["token"]})
         self.assertEqual((again["token"], len(again["users"])), (a["token"], 1))
+        self.assertEqual(again["version"], srv.VERSION)
         user = self.server.sessions[a["token"]][1]
         self.server.sweep(user.last_seen + srv.USER_TIMEOUT + 1)
         status, _ = await self.post("/action", {"token": a["token"], "type": "play"})
