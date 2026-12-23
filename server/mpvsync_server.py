@@ -1,0 +1,654 @@
+#!/usr/bin/env python3
+"""MPVSync server: keeps mpv players in the same room in sync.
+
+One file, standard library only, Python 3.8+.
+
+    python mpvsync_server.py --port 8765 --password secret
+
+The server owns the state of each room (position, paused, speed, who is ready).
+Clients send JSON over HTTP:
+
+    POST /join    enter a room, or resume a session after a dropped connection
+    POST /action  play, pause, seek, ready, chat, ...
+    POST /poll    wait until the room changes (long poll)
+
+Every reply is a full snapshot of the room, so a client that misses an update
+only has to ask again.
+"""
+
+import argparse
+import asyncio
+import hmac
+import json
+import logging
+import math
+import os
+import secrets
+import ssl
+import time
+from collections import deque
+
+VERSION = "1.0.0"
+
+POLL_SECONDS = 25        # how long /poll waits before it answers "nothing new"
+USER_TIMEOUT = 20        # clients send a heartbeat every 5 s
+EMPTY_ROOM_TTL = 3600    # an empty room keeps its position this long
+MAX_HOLD = 30            # longest time one buffering user can hold up a room
+MAX_BODY = 64 * 1024
+MAX_HEADERS = 16 * 1024
+MAX_ROOMS = 1000
+MAX_USERS = 50
+MAX_EVENTS = 50
+
+log = logging.getLogger("mpvsync")
+
+
+class ApiError(Exception):
+    def __init__(self, status, message):
+        super().__init__(message)
+        self.status = status
+        self.message = message
+
+
+# --------------------------------------------------------------------- input
+
+def number(value, low, high, default=None):
+    """A finite float clamped to [low, high], or default if it isn't a number."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return default
+    try:
+        value = float(value)
+    except OverflowError:
+        return default
+    if not math.isfinite(value):
+        return default
+    return min(max(value, low), high)
+
+
+def text(value, limit):
+    """A trimmed single-line string without control characters."""
+    if not isinstance(value, str):
+        return ""
+    value = "".join(c if c.isprintable() else " " for c in value)
+    # Unpaired surrogates are valid JSON but cannot be encoded as UTF-8.
+    value = value.encode("utf-8", "replace").decode("utf-8")
+    return value.strip()[:limit].strip()
+
+
+def clean_file(value):
+    if not isinstance(value, dict):
+        return None
+    return {
+        "name": text(value.get("name"), 300) or "unknown",
+        "duration": number(value.get("duration"), 0, 1e7, 0.0),
+        "size": number(value.get("size"), 0, 1e15, 0.0),
+    }
+
+
+def same_file(a, b, by_duration):
+    """Whether two users have the same video.
+
+    Copies of one video often have different names, so a matching length also
+    counts, but only if by_duration is set: episodes of a series often have the
+    same length too, and moving on to the next one must not count as a match.
+    """
+    def stem(name):
+        return os.path.splitext(name)[0].casefold()
+
+    if stem(a["name"]) == stem(b["name"]):
+        return True
+    if a["size"] and a["size"] == b["size"]:
+        return True
+    return bool(by_duration and a["duration"] and b["duration"]
+                and abs(a["duration"] - b["duration"]) <= 2)
+
+
+def clock(seconds):
+    seconds = int(seconds)
+    h, m, s = seconds // 3600, seconds // 60 % 60, seconds % 60
+    return "%d:%02d:%02d" % (h, m, s) if h else "%d:%02d" % (m, s)
+
+
+# --------------------------------------------------------------------- rooms
+
+class User:
+    def __init__(self, uid, name, now):
+        self.id = uid
+        self.name = name
+        self.token = secrets.token_urlsafe(24)
+        self.last_seen = now
+        self.ready = False
+        self.file = None
+        self.match = False            # has the room's video open and follows it
+        self.pos = None               # last reported position
+        self.buffering_since = None
+
+
+class Room:
+    """State of one room. Every method takes the current time as `now`."""
+
+    def __init__(self, name, now):
+        self.name = name
+        self.users = {}
+        self.next_uid = 1
+        self.version = 1              # grows with every visible change
+        self.rev = 1                  # grows when clients must adopt the position
+        self.file = None
+        self.paused = True
+        self.held = False             # paused for as long as someone buffers
+        self.pos = 0.0                # position at time `at`
+        self.at = now
+        self.speed = 1.0
+        self.gate = True              # play only starts when everyone is ready
+        self.waiting = False          # someone pressed play, not everyone is ready
+        self.carry = set()            # users watching when the video changed
+        self.events = deque(maxlen=MAX_EVENTS)
+        self.next_event = 1
+        self.empty_since = now
+        self.changed = asyncio.Event()
+
+    # -- basics
+
+    def bump(self):
+        self.version += 1
+        event, self.changed = self.changed, asyncio.Event()
+        event.set()
+
+    def say(self, user, kind, message):
+        self.events.append({"id": self.next_event, "kind": kind, "uid": user.id,
+                            "name": user.name, "text": message})
+        self.next_event += 1
+        self.bump()
+
+    def position(self, now):
+        pos = self.pos
+        if not (self.paused or self.held):
+            pos += max(0.0, now - self.at) * self.speed
+        if self.file and self.file["duration"]:
+            pos = min(pos, self.file["duration"])
+        return pos
+
+    def rebase(self, now, pos=None):
+        """Anchor the position at `now`, before anything that affects it changes."""
+        self.pos = self.position(now) if pos is None else pos
+        self.at = now
+
+    def ready_count(self):
+        return "%d/%d" % (sum(u.ready for u in self.users.values()), len(self.users))
+
+    def refresh(self, now):
+        """Re-evaluate whatever depends on the set of users and their state."""
+        if not self.paused and not any(u.match for u in self.users.values()):
+            self.rebase(now)
+            self.paused = True
+            self.bump()
+        held = not self.paused and any(
+            u.match and u.buffering_since is not None
+            and now - u.buffering_since < MAX_HOLD
+            for u in self.users.values())
+        if held != self.held:
+            self.rebase(now)
+            self.held = held
+            self.bump()
+        self.try_start(now)
+
+    def try_start(self, now):
+        if not self.waiting or not self.users:
+            return
+        if self.gate and not all(u.ready for u in self.users.values()):
+            return
+        self.rebase(now)
+        self.waiting = False
+        self.paused = False
+        self.rev += 1
+        self.bump()
+
+    # -- membership
+
+    def join(self, name, now):
+        if len(self.users) >= MAX_USERS:
+            raise ApiError(403, "This room is full")
+        taken = {u.name.casefold() for u in self.users.values()}
+        unique, n = name, 2
+        while unique.casefold() in taken:
+            unique, n = "%s (%d)" % (name, n), n + 1
+        user = User(self.next_uid, unique, now)
+        self.next_uid += 1
+        self.users[user.id] = user
+        self.say(user, "info", "joined")
+        return user
+
+    def leave(self, user, now, reason="left"):
+        if self.users.pop(user.id, None) is None:
+            return
+        self.carry.discard(user.id)
+        if not self.users:
+            self.waiting = False
+            self.empty_since = now
+        self.say(user, "info", reason)
+        self.refresh(now)
+
+    # -- playback
+
+    def nearby(self, user, data, now):
+        """The position to use when `user` pauses or resumes.
+
+        Their own position, so their picture doesn't jump, unless they were out
+        of sync: then the room's position wins.
+        """
+        here = self.position(now)
+        pos = number(data.get("pos"), 0, 1e7)
+        if pos is None or not user.match:
+            return here
+        if not self.paused:
+            pos += self.age(data, now) * self.speed
+        return pos if abs(pos - here) < 3 else here
+
+    @staticmethod
+    def age(data, now):
+        """Seconds since the client measured the position it sent."""
+        return now - number(data.get("at"), now - 5, now, now)
+
+    def play(self, user, data, now):
+        self.rebase(now, self.nearby(user, data, now) if self.paused else None)
+        if not self.paused:
+            return
+        user.ready = True
+        self.waiting = True
+        self.try_start(now)
+        if self.paused:
+            self.say(user, "info", "wants to play (%s ready)" % self.ready_count())
+        else:
+            self.pos += self.age(data, now) * self.speed
+            self.say(user, "info", "started playback")
+
+    def force_play(self, user, data, now):
+        if not self.paused:
+            return
+        self.rebase(now)
+        self.paused = False
+        self.waiting = False
+        self.rev += 1
+        self.say(user, "info", "started playback without waiting")
+
+    def pause(self, user, data, now):
+        if self.paused:
+            self.waiting = False
+            self.bump()
+            return
+        # The client measured this after it paused, so it doesn't age.
+        here = self.position(now)
+        pos = number(data.get("pos"), 0, 1e7)
+        self.rebase(now, pos if user.match and pos is not None
+                    and abs(pos - here) < 3 else here)
+        self.paused = True
+        self.held = False
+        self.waiting = False
+        self.carry.clear()
+        user.ready = False
+        self.rev += 1
+        self.say(user, "info", "paused at " + clock(self.pos))
+
+    def seek(self, user, data, now):
+        pos = number(data.get("pos"), 0, 1e7)
+        if pos is None:
+            raise ApiError(400, "seek needs a position")
+        if not user.match:
+            return
+        if not (self.paused or self.held):
+            pos += self.age(data, now) * self.speed
+        self.rebase(now, pos)
+        self.rev += 1
+        self.say(user, "info", "jumped to " + clock(self.position(now)))
+
+    def set_speed(self, user, data, now):
+        speed = number(data.get("speed"), 0.1, 10)
+        if speed is None:
+            raise ApiError(400, "speed needs a number")
+        if not user.match or abs(speed - self.speed) < 0.001:
+            return
+        self.rebase(now)
+        self.speed = speed
+        self.say(user, "info", "set speed to %gx" % round(speed, 2))
+
+    # -- the video
+
+    def set_file(self, user, data, now):
+        new = clean_file(data.get("file"))
+        was_synced = user.match
+        user.file = new
+        user.buffering_since = None
+        if new is None:
+            user.match = user.ready = False
+            self.bump()
+            self.refresh(now)
+            return
+        others = any(u.match for u in self.users.values() if u is not user)
+        if self.file and same_file(new, self.file, by_duration=not was_synced):
+            ended = (was_synced and self.file["duration"] > 10
+                     and self.position(now) >= self.file["duration"] - 1)
+            if ended:                 # opened again after it finished
+                self.switch(user, data, now)
+            else:
+                self.follow(user, now)
+        elif self.file is None or was_synced or not others:
+            self.switch(user, data, now)
+        else:
+            user.match = user.ready = False
+            self.say(user, "info", "opened a different file: " + new["name"])
+            self.refresh(now)
+
+    def follow(self, user, now):
+        """`user` has the room's video open."""
+        user.match = True
+        if not self.paused or user.id in self.carry:
+            user.ready = True
+        self.bump()
+        self.refresh(now)
+
+    def switch(self, user, data, now):
+        """Make `user`'s video the one the room watches."""
+        first = self.file is None
+        playing = not self.paused
+        watching = {u.id for u in self.users.values() if u.match} | {user.id}
+        self.file = user.file
+        self.rebase(now, number(data.get("pos"), 0, 1e7, 0.0))
+        self.held = False
+        self.waiting = False
+        self.carry = watching if playing else set()
+        self.rev += 1
+        for u in self.users.values():
+            u.match = u is user or bool(
+                u.file and same_file(u.file, self.file, by_duration=False))
+            u.ready = playing and u.match
+            u.buffering_since = None
+        if self.gate:
+            # When one video runs into the next, carry on as soon as everyone who
+            # was watching has it open.
+            self.paused = True
+            self.waiting = playing
+        elif first:
+            self.paused = bool(data.get("paused", True))
+        self.say(user, "info", "opened " + self.file["name"])
+        self.refresh(now)
+
+    def accept(self, user, data, now):
+        """Follow the room although the files look different."""
+        if user.file and self.file and not user.match:
+            self.follow(user, now)
+
+    def use_mine(self, user, data, now):
+        if user.file and not user.match:
+            self.switch(user, data, now)
+
+    # -- everything else
+
+    def set_ready(self, user, data, now):
+        ready = bool(data.get("ready"))
+        if ready == user.ready:
+            return
+        user.ready = ready
+        self.say(user, "info", "is %s (%s)" % (
+            "ready" if ready else "not ready", self.ready_count()))
+        self.refresh(now)
+
+    def set_gate(self, user, data, now):
+        gate = bool(data.get("gate"))
+        if gate == self.gate:
+            return
+        self.gate = gate
+        self.say(user, "info", "turned waiting for everyone %s" % ("on" if gate else "off"))
+        self.refresh(now)
+
+    def chat(self, user, data, now):
+        message = text(data.get("text"), 500)
+        if message:
+            self.say(user, "chat", message)
+
+    def status(self, user, data, now):
+        """Heartbeat. Only wakes the other clients if buffering changed."""
+        user.pos = number(data.get("pos"), 0, 1e7)
+        buffering = bool(data.get("buffering"))
+        if buffering == (user.buffering_since is not None):
+            return
+        user.buffering_since = now if buffering else None
+        self.bump()
+        was_held = self.held
+        self.refresh(now)
+        if self.held and not was_held and user.pos is not None \
+                and self.pos - 5 < user.pos < self.pos:
+            self.pos = user.pos       # wait where the buffering user got stuck
+
+    ACTIONS = {
+        "play": play, "force_play": force_play, "pause": pause, "seek": seek,
+        "speed": set_speed, "file": set_file, "accept": accept,
+        "use_mine": use_mine, "ready": set_ready, "gate": set_gate,
+        "chat": chat, "status": status,
+    }
+
+    def snapshot(self, user, now):
+        return {
+            "v": self.version,
+            "now": now,
+            "room": self.name,
+            "me": user.id,
+            "play": {
+                "rev": self.rev,
+                "paused": self.paused,
+                "held": self.held,
+                "pos": self.pos,
+                "at": self.at,
+                "speed": self.speed,
+                "gate": self.gate,
+                "waiting": self.waiting,
+            },
+            "file": self.file,
+            "users": [{
+                "id": u.id, "name": u.name, "ready": u.ready, "match": u.match,
+                "file": u.file and u.file["name"],
+                "buffering": u.buffering_since is not None,
+            } for u in self.users.values()],
+            "events": list(self.events),
+        }
+
+
+# -------------------------------------------------------------------- server
+
+class Server:
+    def __init__(self, password=""):
+        self.password = password
+        self.rooms = {}
+        self.sessions = {}            # token -> (room, user)
+
+    def session(self, data):
+        token = data.get("token")
+        found = self.sessions.get(token) if isinstance(token, str) else None
+        if not found:
+            raise ApiError(404, "Unknown session")
+        found[1].last_seen = time.monotonic()
+        return found
+
+    async def join(self, data):
+        password = data.get("password")
+        password = password if isinstance(password, str) else ""
+        if self.password and not hmac.compare_digest(
+                password.encode("utf-8", "replace"), self.password.encode("utf-8")):
+            raise ApiError(401, "Wrong password")
+        name, room_name = text(data.get("name"), 32), text(data.get("room"), 64)
+        if not name or not room_name:
+            raise ApiError(400, "A room and a name are required")
+        now = time.monotonic()
+        key = room_name.casefold()
+        room = self.rooms.get(key)
+
+        old = data.get("token")
+        found = self.sessions.get(old) if isinstance(old, str) else None
+        if found and found[0] is room:
+            user = found[1]
+            user.last_seen = now
+        else:
+            if room is None:
+                if len(self.rooms) >= MAX_ROOMS:
+                    raise ApiError(503, "The server is full")
+                room = self.rooms[key] = Room(room_name, now)
+            user = room.join(name, now)
+            self.sessions[user.token] = (room, user)
+            log.info("%s joined %s", user.name, room.name)
+        return dict(room.snapshot(user, now), token=user.token)
+
+    async def action(self, data):
+        room, user = self.session(data)
+        now = time.monotonic()
+        kind = data.get("type")
+        if kind == "leave":
+            self.drop(room, user, now)
+            return {}
+        handler = Room.ACTIONS.get(kind) if isinstance(kind, str) else None
+        if handler is None:
+            raise ApiError(400, "Unknown action")
+        handler(room, user, data, now)
+        return room.snapshot(user, now)
+
+    async def poll(self, data):
+        room, user = self.session(data)
+        if data.get("since") == room.version:
+            try:
+                await asyncio.wait_for(room.changed.wait(), POLL_SECONDS)
+            except asyncio.TimeoutError:
+                pass
+            if user.token not in self.sessions:
+                raise ApiError(404, "Unknown session")
+        return room.snapshot(user, time.monotonic())
+
+    def drop(self, room, user, now, reason="left"):
+        self.sessions.pop(user.token, None)
+        room.leave(user, now, reason)
+        log.info("%s %s %s", user.name, reason, room.name)
+
+    async def housekeeping(self):
+        while True:
+            await asyncio.sleep(1)
+            try:
+                self.sweep(time.monotonic())
+            except Exception:
+                log.exception("housekeeping failed")
+
+    def sweep(self, now):
+        for key, room in list(self.rooms.items()):
+            for user in list(room.users.values()):
+                if now - user.last_seen > USER_TIMEOUT:
+                    self.drop(room, user, now, "lost connection to")
+            room.refresh(now)
+            if not room.users and now - room.empty_since > EMPTY_ROOM_TTL:
+                del self.rooms[key]
+
+    # -- HTTP
+
+    async def respond(self, method, path, headers, reader):
+        """Read the rest of one request. Returns (status, body)."""
+        if path == "/" and method == "GET":
+            return 200, {"mpvsync": VERSION}
+        handler = {"/join": self.join, "/action": self.action,
+                   "/poll": self.poll}.get(path)
+        if handler is None:
+            raise ApiError(404, "Not found")
+        if method != "POST":
+            raise ApiError(405, "Use POST")
+        # Browsers can't send this type to another site without asking first, so
+        # web pages can't talk to a server on the visitor's network.
+        if not headers.get("content-type", "").startswith("application/json"):
+            raise ApiError(415, "Send application/json")
+        length = headers.get("content-length", "")
+        if not (length.isascii() and length.isdigit()):
+            raise ApiError(411, "Content-Length is required")
+        if len(length) > 9 or int(length) > MAX_BODY:
+            raise ApiError(413, "Request too large")
+        body = await asyncio.wait_for(reader.readexactly(int(length)), 10)
+        try:
+            data = json.loads(body)
+        except (ValueError, RecursionError):
+            raise ApiError(400, "Invalid JSON")
+        if not isinstance(data, dict):
+            raise ApiError(400, "Expected a JSON object")
+        return 200, await handler(data)
+
+    async def handle(self, reader, writer):
+        try:
+            head = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), 10)
+            lines = head.decode("latin-1").split("\r\n")
+            headers = {}
+            for line in lines[1:]:
+                key, _, value = line.partition(":")
+                headers[key.strip().lower()] = value.strip()
+            try:
+                parts = lines[0].split(" ")
+                if len(parts) != 3:
+                    raise ApiError(400, "Bad request")
+                status, reply = await self.respond(
+                    parts[0], parts[1].partition("?")[0], headers, reader)
+            except ApiError as e:
+                status, reply = e.status, {"error": e.message}
+            except (asyncio.IncompleteReadError, asyncio.TimeoutError):
+                raise
+            except Exception:
+                log.exception("request failed")
+                status, reply = 500, {"error": "Internal error"}
+            body = json.dumps(reply).encode("ascii")
+            writer.write((
+                "HTTP/1.1 %d %s\r\nContent-Type: application/json\r\n"
+                "Content-Length: %d\r\nCache-Control: no-store\r\n"
+                "Connection: close\r\n\r\n" % (
+                    status, "OK" if status == 200 else "Error", len(body))
+            ).encode("ascii") + body)
+            await asyncio.wait_for(writer.drain(), 10)
+        except (asyncio.IncompleteReadError, asyncio.LimitOverrunError,
+                asyncio.TimeoutError, OSError):
+            pass                      # the client went away or isn't speaking HTTP
+        finally:
+            writer.close()
+            try:
+                await writer.wait_closed()
+            except (OSError, asyncio.TimeoutError):
+                pass
+
+    async def start(self, host=None, port=8765, tls=None):
+        return await asyncio.start_server(
+            self.handle, host, port, ssl=tls, limit=MAX_HEADERS)
+
+
+async def run(args):
+    tls = None
+    if args.cert:
+        tls = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH)
+        tls.load_cert_chain(args.cert, args.key)
+    server = Server(args.password)
+    listener = await server.start(args.host or None, args.port, tls)
+    log.info("MPVSync %s listening on port %d (%s, %s)", VERSION, args.port,
+             "TLS" if tls else "no TLS",
+             "password set" if args.password else "no password")
+    cleaner = asyncio.ensure_future(server.housekeeping())
+    try:
+        async with listener:
+            await listener.serve_forever()
+    finally:
+        cleaner.cancel()
+
+
+def main():
+    parser = argparse.ArgumentParser(description="MPVSync server")
+    parser.add_argument("--host", default="", help="address to listen on (default: all)")
+    parser.add_argument("--port", type=int, default=8765)
+    parser.add_argument("--password", default=os.environ.get("MPVSYNC_PASSWORD", ""),
+                        help="required to join (or set MPVSYNC_PASSWORD)")
+    parser.add_argument("--cert", help="TLS certificate chain (PEM)")
+    parser.add_argument("--key", help="TLS private key (PEM)")
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s",
+                        datefmt="%Y-%m-%d %H:%M:%S")
+    try:
+        asyncio.run(run(parser.parse_args()))
+    except KeyboardInterrupt:
+        pass
+
+
+if __name__ == "__main__":
+    main()

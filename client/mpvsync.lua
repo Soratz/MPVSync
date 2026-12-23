@@ -1,0 +1,830 @@
+-- MPVSync: watch videos in sync with other people through an MPVSync server.
+--
+-- Install: copy this file to mpv's "scripts" folder. Press Alt+s in mpv.
+-- Settings: script-opts/mpvsync.conf. Documentation: README.md.
+--
+-- mpv's Lua has no sockets, so the script talks HTTP through curl, which is part
+-- of Windows 10+, macOS and nearly every Linux. One request (/poll) is always
+-- open and returns when something in the room changes; another (/action) is made
+-- whenever this user does something. Each reply is a full snapshot of the room.
+
+local mp = require "mp"
+local msg = require "mp.msg"
+local utils = require "mp.utils"
+local has_input, input = pcall(require, "mp.input")   -- mpv 0.38+
+
+local opts = {
+    server = "",          -- host:port or https://host
+    room = "",
+    name = "",
+    password = "",
+    autoconnect = false,  -- join at startup (needs server, room and name)
+    panel = "auto",       -- user list: auto (while paused), always, never
+    notify = true,        -- show who paused, jumped, joined, ...
+    notify_seconds = 5,
+    font_size = 20,
+    soft_sync = true,     -- fix small differences by changing speed up to 5%
+    hard_sync = 1,        -- jump if further off than this many seconds
+    curl = "curl",
+}
+require("mp.options").read_options(opts, "mpvsync")
+
+local HEARTBEAT = 5
+
+-- Connection
+local status = "off"      -- off, connecting, on, lost
+local gen = 0             -- grows on every (dis)connect; replies to older ones are dropped
+local token               -- session on the server
+local snap                -- latest snapshot of the room
+local queue = {}          -- actions to send, oldest first
+local inflight            -- action being sent
+local requests = {}       -- running curl processes
+local retry_timer
+local retry_delay = 1
+local clock = {}          -- measurements of the server's clock
+local last_event = 0
+local beats = 0
+
+-- Player. `want_*` is what the room asked for, so a property that changes to
+-- anything else was changed by the user.
+local loaded = false      -- a video is open and shows its first frame
+local reported = false    -- the server knows about it
+local want_pause
+local want_speed
+local paused_before = false
+local correction = 1      -- factor on the room's speed to fix small differences
+local applied_rev
+local own_seek            -- target of a seek made by this script
+local seek_seen           -- when a seek started that hasn't landed yet
+local last_hard = 0
+local far_off = 0         -- checks in a row that found the player too far off
+local buffering = false
+local warned_file
+local pause_timer = nil
+
+-- Display
+local overlay = mp.create_osd_overlay("ass-events")
+local toasts = {}
+local panel = opts.panel
+local render
+
+-------------------------------------------------------------------- helpers
+
+local function toast(text, color)
+    toasts[#toasts + 1] = {text = text, color = color, ends = mp.get_time() + opts.notify_seconds}
+    if #toasts > 8 then table.remove(toasts, 1) end
+    render()
+end
+
+-- curl for Windows converts arguments to the system codepage, so everything
+-- outside ASCII is sent as \uXXXX.
+local function to_json(value)
+    local s = utils.format_json(value)
+    s = s:gsub("[\194-\244][\128-\191]+", function(c)
+        local lead, code, size = c:byte(1)
+        if lead < 224 then code, size = lead - 192, 2
+        elseif lead < 240 then code, size = lead - 224, 3
+        else code, size = lead - 240, 4 end
+        if #c ~= size then return "?" end
+        for i = 2, size do code = code * 64 + c:byte(i) - 128 end
+        if code < 0x10000 then return ("\\u%04x"):format(code) end
+        code = code - 0x10000
+        return ("\\u%04x\\u%04x"):format(0xD800 + math.floor(code / 1024), 0xDC00 + code % 1024)
+    end)
+    return (s:gsub("[\128-\255]", "?"))
+end
+
+local function base_url()
+    local url = opts.server:gsub("%s", ""):gsub("/+$", "")
+    if not url:find("^https?://") then url = "http://" .. url end
+    return url
+end
+
+local function curl_args(path, body, timeout, discard_output)
+    local args = {
+        opts.curl, "-q", "-g", discard_output and "-s" or "-sS", "--proto", "=http,https",
+        "--connect-timeout", "8", "--max-time", tostring(timeout),
+        "-H", "Content-Type: application/json", "--data-raw", to_json(body),
+        base_url() .. path,
+    }
+    if discard_output then
+        args[#args + 1] = "-o"
+        args[#args + 1] = package.config:sub(1, 1) == "\\" and "NUL" or "/dev/null"
+    else
+        args[#args + 1] = "-w"
+        args[#args + 1] = "\\n%{http_code} %{time_pretransfer} %{time_starttransfer} %{time_total}"
+    end
+    return args
+end
+
+-- callback(reply, nil, timing) or callback(nil, error, http_code)
+local function request(path, body, timeout, callback)
+    local started_in = gen
+    local handle
+    handle = mp.command_native_async({
+        name = "subprocess", args = curl_args(path, body, timeout),
+        playback_only = false, capture_stdout = true, capture_stderr = true,
+    }, function(ok, res, err)
+        local received = mp.get_time()
+        if handle then requests[handle] = nil end
+        if started_in ~= gen then return end
+        if not ok or not res or res.error_string == "init" then
+            callback(nil, "could not run curl" .. (err and (": " .. tostring(err)) or ""))
+            return
+        end
+        local text, code, pre, start, total =
+            (res.stdout or ""):match("^(.*)\n(%d+) (%S+) (%S+) (%S+)%s*$")
+        code = tonumber(code) or 0
+        if res.status ~= 0 or code == 0 then
+            local reason = (res.stderr or ""):gsub("^curl: %(%d+%) ", ""):gsub("%s+$", "")
+            callback(nil, reason ~= "" and reason or "connection failed")
+            return
+        end
+        local reply = utils.parse_json(text)
+        if code ~= 200 or type(reply) ~= "table" then
+            callback(nil, type(reply) == "table" and reply.error
+                or ("not an MPVSync server (HTTP " .. code .. ")"), code)
+            return
+        end
+        callback(reply, nil, {received = received, pre = tonumber(pre) or 0,
+            start = tonumber(start) or 0, total = tonumber(total) or 0})
+    end)
+    if handle then requests[handle] = true end
+end
+
+-- The server puts its clock in every reply. curl reports when the request was
+-- sent and when the first byte came back; the reply left halfway in between.
+local function measure_clock(reply, timing)
+    local rtt = timing.start - timing.pre
+    local first_byte = timing.received - (timing.total - timing.start)
+    clock[#clock + 1] = {rtt = rtt, offset = reply.now - (first_byte - rtt / 2)}
+    if #clock > 12 then table.remove(clock, 1) end
+end
+
+local function server_now()
+    local best
+    for _, sample in ipairs(clock) do
+        if not best or sample.rtt < best.rtt then best = sample end
+    end
+    return best and mp.get_time() + best.offset
+end
+
+---------------------------------------------------------------------- state
+
+local function me()
+    for _, user in ipairs(snap and snap.users or {}) do
+        if user.id == snap.me then return user end
+    end
+end
+
+local function following()
+    if status ~= "on" or not loaded or not reported then return false end
+    local user = me()
+    return user ~= nil and user.match
+end
+
+local function room_paused()
+    return snap.play.paused or snap.play.held
+end
+
+local function room_position()
+    local play = snap.play
+    local pos = play.pos
+    if not room_paused() then
+        pos = pos + math.max(0, (server_now() or play.at) - play.at) * play.speed
+    end
+    local duration = mp.get_property_number("duration")
+    if duration then pos = math.min(pos, duration) end
+    return pos
+end
+
+local passive = {status = true, chat = true}
+
+-- True while the server doesn't know the user's latest action yet. Snapshots
+-- that arrive meanwhile are out of date and must not undo it.
+local function action_pending()
+    if pause_timer then return true end
+    -- A seek by the user that hasn't landed. Some never do, e.g. past the end.
+    if seek_seen and not own_seek and mp.get_time() - seek_seen < 3 then return true end
+    if (inflight and not passive[inflight.type]) then return true end
+    for _, action in ipairs(queue) do
+        if not passive[action.type] then return true end
+    end
+    return false
+end
+
+local function set_pause(value)
+    want_pause = value
+    if mp.get_property_bool("pause") ~= value then
+        mp.set_property_bool("pause", value)
+    end
+end
+
+local function set_speed(value)
+    want_speed = value
+    if math.abs(mp.get_property_number("speed", 1) - value) > 0.001 then
+        mp.set_property_number("speed", value)
+    end
+end
+
+local function jump(pos)
+    own_seek = pos
+    mp.commandv("seek", ("%.3f"):format(pos), "absolute+exact")
+end
+
+-- Make the player do what the room does.
+local function follow_room()
+    if not following() then
+        if want_speed and correction ~= 1 and snap then set_speed(snap.play.speed) end
+        correction, applied_rev = 1, nil
+        return
+    end
+    if action_pending() then return end
+    local play = snap.play
+    local paused = room_paused()
+
+    if play.rev ~= applied_rev then
+        applied_rev = play.rev
+        correction = 1
+        local pos = mp.get_property_number("time-pos")
+        local target = room_position()
+        if not pos or math.abs(pos - target) > (paused and 0.1 or 0.3) then jump(target) end
+    end
+    set_speed(play.speed * correction)
+    -- With --keep-open mpv pauses itself at the end; leave that alone.
+    if paused or not mp.get_property_bool("eof-reached") then set_pause(paused) end
+end
+
+-- Runs twice a second during playback.
+local function correct_drift()
+    if not following() or action_pending() or room_paused() or own_seek
+        or mp.get_property_bool("pause") or mp.get_property_bool("seeking")
+        or mp.get_property_bool("paused-for-cache") or mp.get_property_bool("eof-reached") then
+        return
+    end
+    local pos = mp.get_property_number("time-pos")
+    if not pos then return end
+    local drift = pos - room_position()
+    if math.abs(drift) > opts.hard_sync then
+        -- Look twice: the user may have started a seek a moment ago.
+        far_off = far_off + 1
+        if far_off >= 2 and mp.get_time() - last_hard > 4 then
+            last_hard = mp.get_time()
+            correction = 1
+            set_speed(snap.play.speed)
+            jump(room_position())
+        end
+        return
+    end
+    far_off = 0
+    if not opts.soft_sync then return end
+    -- Start correcting at 0.1 s, stop below 0.03 s.
+    if math.abs(drift) < (correction == 1 and 0.1 or 0.03) then
+        correction = 1
+    else
+        local change = math.min(math.max(math.abs(drift) * 0.3, 0.01), 0.05)
+        change = math.floor(change * 100 + 0.5) / 100
+        correction = drift > 0 and 1 - change or 1 + change
+    end
+    set_speed(snap.play.speed * correction)
+end
+
+---------------------------------------------------------------- connection
+
+local connect, pump, poll
+
+local function publish()
+    -- For other scripts, auto-profiles and tests.
+    local ready, total = 0, 0
+    for _, user in ipairs(snap and snap.users or {}) do
+        total = total + 1
+        if user.ready then ready = ready + 1 end
+    end
+    mp.set_property_native("user-data/mpvsync", {
+        status = status, room = snap and snap.room or "", ready = ready, users = total,
+        following = following(), waiting = snap ~= nil and snap.play.waiting,
+    })
+end
+
+local function stop_requests()
+    gen = gen + 1
+    for handle in pairs(requests) do mp.abort_async_command(handle) end
+    requests, queue, inflight = {}, {}, nil
+    if retry_timer then retry_timer:kill() end
+    retry_timer = nil
+end
+
+local function connection_lost(reason)
+    msg.warn("connection lost: " .. reason)
+    if status == "on" then toast("Connection lost, reconnecting…", "error") end
+    stop_requests()
+    status = "lost"
+    retry_timer = mp.add_timeout(retry_delay, function() connect() end)
+    retry_delay = math.min(retry_delay * 2, 15)
+    render()
+end
+
+local function describe(event)
+    if event.kind == "chat" then return event.name .. ": " .. event.text end
+    return event.name .. " " .. event.text
+end
+
+local function receive(new)
+    if snap and new.v < snap.v then return end
+    snap = new
+    for _, event in ipairs(new.events or {}) do
+        if event.id > last_event then
+            last_event = event.id
+            if event.kind == "chat" then
+                toast(describe(event), "chat")
+            elseif event.uid ~= new.me and opts.notify then
+                toast(describe(event))
+            end
+        end
+    end
+    local user = me()
+    if loaded and reported and user and not user.match and snap.file and not action_pending() then
+        if warned_file ~= snap.file.name then
+            warned_file = snap.file.name
+            toast("The room is watching a different file: " .. snap.file.name, "error")
+            toast("Open it, or press the menu key (Alt+s) for other options")
+        end
+    elseif user and user.match then
+        warned_file = nil
+    end
+    follow_room()
+    render()
+end
+
+local function send(action)
+    if status ~= "on" then return end
+    -- Holding a seek key makes many of these; only the last one matters.
+    local last = queue[#queue]
+    if last and last.type == action.type and action.type ~= "chat" then
+        queue[#queue] = action
+    else
+        queue[#queue + 1] = action
+    end
+    pump()
+end
+
+function pump()
+    if inflight or status ~= "on" or #queue == 0 then return end
+    inflight = table.remove(queue, 1)
+    inflight.token = token
+    request("/action", inflight, 10, function(reply, err, info)
+        inflight = nil
+        if reply then
+            measure_clock(reply, info)
+            receive(reply)
+            pump()
+        elseif info and info >= 400 and info < 500 and info ~= 404 then
+            msg.error("the server rejected an action: " .. err)
+            pump()
+        else
+            connection_lost(err)
+        end
+    end)
+end
+
+function poll()
+    request("/poll", {token = token, since = snap.v}, 40, function(reply, err)
+        if not reply then return connection_lost(err) end
+        receive(reply)
+        poll()
+    end)
+end
+
+local function with_position(action)
+    action.pos = mp.get_property_number("time-pos")
+    action.at = server_now()
+    return action
+end
+
+local function heartbeat()
+    if status == "on" and not inflight and #queue == 0 then
+        send({type = "status", pos = mp.get_property_number("time-pos"), buffering = buffering})
+    end
+end
+
+local function report_file()
+    if status ~= "on" or not loaded then return end
+    local path = mp.get_property("path", "")
+    local name = mp.get_property("filename", path)
+    if path:find("://", 1, true) then
+        -- Don't send URLs, they may contain access tokens.
+        name = mp.get_property("media-title", name):gsub("[?&].*", "")
+    end
+    reported = true
+    send(with_position({
+        type = "file", paused = paused_before,
+        file = {name = name, duration = mp.get_property_number("duration"),
+                size = mp.get_property_number("file-size")},
+    }))
+end
+
+local function disconnect(quiet)
+    if status == "off" then return end
+    if token then
+        -- Detached, so that it also gets sent when mpv is closing. The process then
+        -- shares mpv's terminal, so it must not print anything.
+        mp.command_native({name = "subprocess", detach = true, playback_only = false,
+            args = curl_args("/action", {type = "leave", token = token}, 5, true)})
+    end
+    stop_requests()
+    status, token, snap = "off", nil, nil
+    if correction ~= 1 and want_speed then set_speed(want_speed / correction) end
+    correction, applied_rev, warned_file = 1, nil, nil
+    if not quiet then toast("Left the room") end
+    render()
+end
+
+local ask_password
+
+function connect()
+    stop_requests()
+    if status ~= "lost" then status = "connecting" end
+    render()
+    request("/join", {room = opts.room, name = opts.name, password = opts.password, token = token}, 15,
+        function(reply, err, info)
+            if not reply then
+                if info == 401 then
+                    status = "off"
+                    token, snap = nil, nil
+                    render()
+                    ask_password()
+                elseif info and info >= 400 and info < 500 then
+                    status, token, snap = "off", nil, nil
+                    toast("Could not join: " .. err, "error")
+                elseif status == "connecting" then
+                    toast("Could not connect: " .. err, "error")
+                    connection_lost(err)
+                else
+                    connection_lost(err)
+                end
+                return
+            end
+            local resumed = token == reply.token
+            if not resumed then
+                clock, last_event = {}, 0
+                for _, event in ipairs(reply.events or {}) do last_event = event.id end
+            end
+            measure_clock(reply, info)
+            if status == "lost" then toast("Reconnected")
+            else toast(("Joined “%s” as %s"):format(reply.room, opts.name)) end
+            status, token, snap = "on", reply.token, nil
+            retry_delay, beats, applied_rev = 1, 0, nil
+            reported = false
+            if loaded then
+                paused_before = mp.get_property_bool("pause")
+                report_file()
+            end
+            receive(reply)
+            poll()
+        end)
+end
+
+------------------------------------------------------------- player events
+
+mp.register_event("start-file", function()
+    loaded, reported, own_seek, seek_seen = false, false, nil, nil
+end)
+
+mp.register_event("file-loaded", function()
+    paused_before = mp.get_property_bool("pause")
+    -- Don't run ahead while the server is asked where the room is.
+    if status == "on" then set_pause(true) end
+end)
+
+mp.register_event("seek", function() seek_seen = mp.get_time() end)
+
+mp.register_event("playback-restart", function()
+    if not loaded then
+        loaded, own_seek, seek_seen = true, nil, nil
+        report_file()
+        return
+    end
+    if not seek_seen then return end
+    seek_seen = nil
+    local pos = mp.get_property_number("time-pos")
+    local target = own_seek
+    own_seek = nil
+    if not pos or not following() then return end
+    if (target and math.abs(pos - target) < 3) or math.abs(pos - room_position()) < 0.2 then
+        follow_room()   -- catch up on what had to wait for the seek
+        return
+    end
+    correction = 1
+    send(with_position({type = "seek"}))
+end)
+
+mp.observe_property("idle-active", "bool", function(_, idle)
+    if not idle then return end
+    loaded, reported = false, false
+    send({type = "file"})
+    render()
+end)
+
+local function user_paused(paused)
+    if paused or snap.play.held and not snap.play.paused then
+        -- While the room waits for someone's buffer the player is paused already,
+        -- so the pause key arrives here as "unpause".
+        set_pause(true)
+        send(with_position({type = "pause"}))
+        return
+    end
+    local others_ready = true
+    for _, user in ipairs(snap.users) do
+        if user.id ~= snap.me and not user.ready then others_ready = false end
+    end
+    set_pause(snap.play.gate and not others_ready)
+    send(with_position({type = "play"}))
+end
+
+mp.observe_property("pause", "bool", function(_, paused)
+    if paused == nil or not following() or paused == want_pause or pause_timer then return end
+    -- Frame stepping unpauses for a moment, so look again shortly after.
+    pause_timer = mp.add_timeout(0.05, function()
+        pause_timer = nil
+        local now_paused = mp.get_property_bool("pause")
+        if not following() then return end
+        if now_paused == want_pause or (now_paused and mp.get_property_bool("eof-reached")) then
+            follow_room()
+        else
+            user_paused(now_paused)
+        end
+    end)
+end)
+
+mp.observe_property("speed", "number", function(_, speed)
+    if not speed or not want_speed or not following() then return end
+    if math.abs(speed - want_speed) < 0.001 then return end
+    -- [ and ] multiply the current speed, which may include our correction.
+    speed = math.floor(speed / correction * 100 + 0.5) / 100
+    correction = 1
+    set_speed(speed)
+    send({type = "speed", speed = speed})
+end)
+
+mp.observe_property("paused-for-cache", "bool", function(_, waiting)
+    local value = waiting == true
+    mp.add_timeout(value and 0.3 or 0, function()
+        if (mp.get_property_bool("paused-for-cache") == true) ~= value or buffering == value then return end
+        buffering = value
+        send({type = "status", pos = mp.get_property_number("time-pos"), buffering = buffering})
+    end)
+end)
+
+mp.add_periodic_timer(0.5, function()
+    if #toasts > 0 and toasts[1].ends < mp.get_time() then
+        table.remove(toasts, 1)
+        render()
+    end
+    if status ~= "on" then return end
+    correct_drift()
+    -- A few quick heartbeats after joining, to measure the server's clock.
+    beats = beats + 1
+    if beats <= 6 or beats % (HEARTBEAT * 2) == 0 then heartbeat() end
+end)
+
+mp.register_event("shutdown", function() disconnect(true) end)
+
+------------------------------------------------------------------- display
+
+local colors = {   -- BGR
+    ready = "7FD36B", waiting = "4FB8FF", error = "6B6BFF", chat = "FFD28A", dim = "B0B0B0", text = "FFFFFF",
+}
+
+local function escape(text, limit)
+    -- Cut between characters, not in the middle of one.
+    if limit and #text > limit then
+        text = text:sub(1, limit):gsub("[\194-\244][\128-\191]*$", "") .. "…"
+    end
+    -- A zero-width character after "\" keeps libass from seeing an escape sequence.
+    return (text:gsub("\\", "\\\226\129\160"):gsub("{", "\\{"):gsub("\n", " "))
+end
+
+local function colored(color, text)
+    return ("{\\1c&H%s&}%s"):format(colors[color], text)
+end
+
+local function panel_lines()
+    local lines = {}
+    if status == "connecting" then return {colored("dim", "MPVSync: connecting…")} end
+    if status == "lost" then return {colored("error", "MPVSync: reconnecting…")} end
+    if not snap then return lines end
+    local ready, missing = 0, {}
+    for _, user in ipairs(snap.users) do
+        if user.ready then ready = ready + 1 else missing[#missing + 1] = escape(user.name, 32) end
+    end
+    lines[1] = "{\\b1}" .. colored("text", escape(snap.room, 40)) .. "{\\b0}   "
+        .. colored(ready == #snap.users and "ready" or "waiting", ("%d/%d ready"):format(ready, #snap.users))
+    for _, user in ipairs(snap.users) do
+        local note = ""
+        if not user.file then note = "no video"
+        elseif not user.match then note = escape(user.file, 40)
+        elseif user.buffering then note = "buffering" end
+        if note ~= "" then note = colored("dim", "  (" .. note .. ")") end
+        lines[#lines + 1] = colored("text", escape(user.name, 32)) .. note
+            .. "  " .. (user.ready and colored("ready", "●") or colored("waiting", "○"))
+    end
+    local play = snap.play
+    if play.waiting and #missing > 0 then
+        lines[#lines + 1] = colored("waiting", "Waiting for " .. table.concat(missing, ", "))
+    elseif play.held and not play.paused then
+        lines[#lines + 1] = colored("waiting", "Paused while someone is buffering")
+    elseif play.paused and following() then
+        lines[#lines + 1] = colored("dim", play.gate and "Press play when you are ready" or "Paused")
+    end
+    return lines
+end
+
+local last_osd
+function render()
+    local lines = {}
+    if panel == "always" or status == "connecting" or status == "lost"
+        or (panel == "auto" and status == "on" and snap and room_paused()) then
+        lines = panel_lines()
+    end
+    if #toasts > 0 and #lines > 0 then lines[#lines + 1] = "" end
+    for _, item in ipairs(toasts) do
+        lines[#lines + 1] = colored(item.color or "text", escape(item.text, 160))
+    end
+    local data = ""
+    if #lines > 0 then
+        data = ("{\\an9\\fs%d\\bord1.5\\shad0\\3c&H000000&}"):format(opts.font_size)
+            .. table.concat(lines, "\\N")
+    end
+    if data ~= last_osd then
+        last_osd = data
+        overlay.data = data
+        if data == "" then overlay:remove() else overlay:update() end
+    end
+    publish()
+end
+
+------------------------------------------------------------------ controls
+
+local function ask(prompt, default, callback)
+    if not has_input then
+        toast("This needs mpv 0.38 or newer. Use script-opts/mpvsync.conf instead.", "error")
+        return
+    end
+    input.get({
+        prompt = prompt, default_text = default,
+        cursor_position = default and #default + 1 or nil,
+        submit = function(text)
+            input.terminate()
+            -- Opening the next prompt from inside this callback would close it.
+            mp.add_timeout(0.05, function() callback((text:gsub("^%s+", ""):gsub("%s+$", ""))) end)
+        end,
+    })
+end
+
+-- With --no-config there is no config folder to remember anything in.
+local saved_path = mp.get_property("options/config") ~= "no"
+    and mp.command_native({"expand-path", "~~home/mpvsync-last.json"})
+
+local function load_last()
+    local file = saved_path and io.open(saved_path, "r")
+    local last = file and utils.parse_json(file:read("*a") or "")
+    if file then file:close() end
+    last = type(last) == "table" and last or {}
+    for _, key in ipairs({"server", "room", "name"}) do
+        if opts[key] == "" and type(last[key]) == "string" then opts[key] = last[key] end
+    end
+    if opts.name == "" then opts.name = os.getenv("USERNAME") or os.getenv("USER") or "" end
+end
+
+local function save_last()
+    local file = saved_path and io.open(saved_path, "w")
+    if not file then return end
+    file:write((utils.format_json({server = opts.server, room = opts.room, name = opts.name})))
+    file:close()
+end
+
+local function join()
+    if opts.server == "" or opts.room == "" or opts.name == "" then
+        toast("Server, room and name are required", "error")
+        return
+    end
+    disconnect(true)
+    save_last()
+    retry_delay = 1
+    connect()
+end
+
+function ask_password()
+    toast("This server needs a password" .. (opts.password ~= "" and " (the current one is wrong)" or ""), "error")
+    if not has_input then return end
+    ask("Password: ", nil, function(password)
+        if password == "" then return end
+        opts.password = password
+        join()
+    end)
+end
+
+local function join_dialog()
+    ask("Server (host:port): ", opts.server, function(server)
+        opts.server = server
+        ask("Room: ", opts.room, function(room)
+            opts.room = room
+            ask("Your name: ", opts.name, function(name)
+                opts.name = name
+                join()
+            end)
+        end)
+    end)
+end
+
+local function require_room(action)
+    return function(...)
+        if status ~= "on" or not snap then
+            toast("Not in a room. Press the menu key (Alt+s) to join one.")
+            return
+        end
+        action(...)
+    end
+end
+
+local toggle_ready = require_room(function()
+    local user = me()
+    if user then send({type = "ready", ready = not user.ready}) end
+end)
+
+local say = require_room(function()
+    ask("Say: ", nil, function(text)
+        if text ~= "" then send({type = "chat", text = text}) end
+    end)
+end)
+
+local force_play = require_room(function() send({type = "force_play"}) end)
+
+local function toggle_panel()
+    local visible = panel == "always" or (panel == "auto" and snap and room_paused())
+    panel = visible and "never" or "always"
+    render()
+end
+
+local function menu()
+    local items = {}
+    local function add(label, action) items[#items + 1] = {label = label, action = action} end
+    if status == "off" then
+        if opts.server ~= "" and opts.room ~= "" and opts.name ~= "" then
+            add(("Join “%s” on %s as %s"):format(opts.room, opts.server, opts.name), join)
+        end
+        add("Join a room…", join_dialog)
+    else
+        local user = me()
+        if status == "on" and user then
+            add(user.ready and "I'm not ready" or "I'm ready", toggle_ready)
+            add("Chat…", say)
+            if snap.play.paused then add("Play without waiting for the others", force_play) end
+            if user.file and not user.match then
+                add("Sync anyway: my file is the same video", function() send({type = "accept"}) end)
+                add("Switch the room to my file", function() send(with_position({type = "use_mine"})) end)
+            end
+            add(snap.play.gate and "Stop waiting for everyone to be ready"
+                or "Wait for everyone to be ready before playing",
+                function() send({type = "gate", gate = not snap.play.gate}) end)
+        end
+        add("Join another room…", join_dialog)
+        add("Leave the room", function() disconnect() end)
+    end
+    if not has_input or not input.select then
+        -- The menu needs mpv 0.39; without it, do the most likely thing.
+        if status == "off" then items[1].action() else disconnect() end
+        return
+    end
+    local labels = {}
+    for i, item in ipairs(items) do labels[i] = item.label end
+    input.select({
+        prompt = "MPVSync:", items = labels,
+        submit = function(i) mp.add_timeout(0.05, items[i].action) end,
+    })
+end
+
+mp.add_key_binding("Alt+s", "menu", menu)
+mp.add_key_binding("Alt+r", "ready", toggle_ready)
+mp.add_key_binding("Alt+c", "chat", say)
+mp.add_key_binding("Alt+p", "force-play", force_play)
+mp.add_key_binding("Alt+u", "panel", toggle_panel)
+
+-- For input.conf and other scripts: script-message mpvsync-join room name server
+mp.register_script_message("mpvsync-join", function(room, name, server)
+    if room and room ~= "" then opts.room = room end
+    if name and name ~= "" then opts.name = name end
+    if server and server ~= "" then opts.server = server end
+    join()
+end)
+mp.register_script_message("mpvsync-leave", function() disconnect() end)
+mp.register_script_message("mpvsync-chat", require_room(function(text)
+    if text and text ~= "" then send({type = "chat", text = text}) end
+end))
+mp.register_script_message("mpvsync-ready", require_room(function(value)
+    send({type = "ready", ready = value ~= "no"})
+end))
+
+load_last()
+publish()
+if opts.autoconnect then join() end
