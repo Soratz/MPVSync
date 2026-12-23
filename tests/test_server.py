@@ -388,8 +388,8 @@ class HttpTest(unittest.IsolatedAsyncioTestCase):
         await act(a, type="bookmark", pos=75.5, text=" iyi sahne ğ ")
         await act(b, type="bookmark", pos=3)
         _, reply = await act(a, type="status")
-        self.assertEqual((reply["bookmarks"], reply["events"][-2]["text"], reply["events"][-1]["text"]),
-                         (2, "bookmarked 1:15: iyi sahne ğ", "bookmarked 0:03"))
+        self.assertEqual(reply["bookmarks"], 2)
+        self.assertNotIn("bookmark", json.dumps(reply["events"]))       # nobody is told
         _, reply = await self.post("/bookmarks", {"token": b})
         self.assertEqual(reply["bookmarks"], [
             {"id": 2, "pos": 3.0, "text": "", "name": "B", "file": "Other.mkv"},

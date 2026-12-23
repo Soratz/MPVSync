@@ -30,7 +30,7 @@ import ssl
 import time
 from collections import deque
 
-VERSION = "1.0.12"         # set by .githooks/pre-commit
+VERSION = "1.0.13"         # set by .githooks/pre-commit
 
 POLL_SECONDS = 25        # how long /poll waits before it answers "nothing new"
 LOST_AFTER = 10          # clients send a heartbeat every 5 s
@@ -524,12 +524,12 @@ class Room:
             raise ApiError(400, "A bookmark needs an open video")
         if len(self.bookmarks) >= MAX_BOOKMARKS:
             raise ApiError(403, "This room has too many bookmarks")
-        comment = text(data.get("text"), 200)
         self.bookmarks.append({
-            "id": self.next_bookmark, "pos": pos, "text": comment, "name": user.name,
+            "id": self.next_bookmark, "pos": pos, "name": user.name,
+            "text": text(data.get("text"), 200),
             "file": (self.file if user.match else user.file)["name"]})
         self.next_bookmark += 1
-        self.say(user, "info", "bookmarked " + clock(pos) + (comment and ": " + comment))
+        self.bump()                   # updates the count, without a message
 
     def delete_bookmark(self, user, data, now):
         for bookmark in self.bookmarks:

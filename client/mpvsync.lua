@@ -8,7 +8,7 @@
 -- open and returns when something in the room changes; another (/action) is made
 -- whenever this user does something. Each reply is a full snapshot of the room.
 
-local VERSION = "1.0.12"   -- set by .githooks/pre-commit
+local VERSION = "1.0.13"   -- set by .githooks/pre-commit
 
 local mp = require "mp"
 local msg = require "mp.msg"
