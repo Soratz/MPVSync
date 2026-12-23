@@ -1,2 +1,3 @@
 # cmd needs CRLF. Stored that way, so that direct downloads from GitHub have it too.
 *.bat -text
+.githooks/* text eol=lf

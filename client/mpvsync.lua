@@ -8,6 +8,8 @@
 -- open and returns when something in the room changes; another (/action) is made
 -- whenever this user does something. Each reply is a full snapshot of the room.
 
+local VERSION = "1.0.6"   -- set by .githooks/pre-commit
+
 local mp = require "mp"
 local msg = require "mp.msg"
 local utils = require "mp.utils"
@@ -30,6 +32,7 @@ local opts = {
 require("mp.options").read_options(opts, "mpvsync")
 
 local HEARTBEAT = 5
+local LOST_AFTER = 10     -- as in the server: the others pause after this much silence
 
 -- Connection
 local status = "off"      -- off, connecting, on, lost
@@ -44,6 +47,8 @@ local retry_delay = 1
 local clock = {}          -- measurements of the server's clock
 local last_event = 0
 local beats = 0
+local last_reply = 0      -- when the server was last heard from
+local gave_notice = false -- told the user that playback paused because of that
 
 -- Player. `want_*` is what the room asked for, so a property that changes to
 -- anything else was changed by the user.
@@ -140,6 +145,7 @@ local function request(path, body, timeout, callback)
             callback(nil, reason ~= "" and reason or "connection failed")
             return
         end
+        last_reply, gave_notice = received, false
         local reply = utils.parse_json(text)
         if code ~= 200 or type(reply) ~= "table" then
             callback(nil, type(reply) == "table" and reply.error
@@ -320,8 +326,23 @@ local function connection_lost(reason)
     stop_requests()
     status = "lost"
     retry_timer = mp.add_timeout(retry_delay, function() connect() end)
-    retry_delay = math.min(retry_delay * 2, 15)
+    retry_delay = math.min(retry_delay * 2, 5)
     render()
+end
+
+-- The others stop when they haven't heard from this player for a while. Stop here
+-- as well, so that nobody misses anything. The user can still play on alone.
+local function pause_if_cut_off()
+    if gave_notice or not token or not snap or not (snap.settings or {}).wait_lost
+        or mp.get_time() - last_reply < LOST_AFTER then
+        return
+    end
+    gave_notice = true
+    local user = me()
+    if loaded and user and user.match and not mp.get_property_bool("pause") then
+        set_pause(true)
+        toast("Paused until the connection is back. Press play to go on alone.", "error")
+    end
 end
 
 local function describe(event)
@@ -360,7 +381,7 @@ local function send(action)
     if status ~= "on" then return end
     -- Holding a seek key makes many of these; only the last one matters.
     local last = queue[#queue]
-    if last and last.type == action.type and action.type ~= "chat" then
+    if last and last.type == action.type and last.name == action.name and action.type ~= "chat" then
         queue[#queue] = action
     else
         queue[#queue + 1] = action
@@ -445,7 +466,8 @@ function connect()
     stop_requests()
     if status ~= "lost" then status = "connecting" end
     render()
-    request("/join", {room = opts.room, name = opts.name, password = opts.password, token = token}, 15,
+    request("/join", {room = opts.room, name = opts.name, password = opts.password, token = token,
+            pos = loaded and mp.get_property_number("time-pos") or nil}, 15,
         function(reply, err, info)
             if not reply then
                 if info == 401 then
@@ -580,6 +602,7 @@ mp.add_periodic_timer(0.5, function()
         table.remove(toasts, 1)
         render()
     end
+    pause_if_cut_off()
     if status ~= "on" then return end
     correct_drift()
     -- A few quick heartbeats after joining, to measure the server's clock.
@@ -621,7 +644,8 @@ local function panel_lines()
         .. colored(ready == #snap.users and "ready" or "waiting", ("%d/%d ready"):format(ready, #snap.users))
     for _, user in ipairs(snap.users) do
         local note = ""
-        if not user.file then note = "no video"
+        if user.lost then note = "connection lost"
+        elseif not user.file then note = "no video"
         elseif not user.match then note = escape(user.file, 40)
         elseif user.buffering then note = "buffering" end
         if note ~= "" then note = colored("dim", "  (" .. note .. ")") end
@@ -632,7 +656,17 @@ local function panel_lines()
     if play.waiting and #missing > 0 then
         lines[#lines + 1] = colored("waiting", "Waiting for " .. table.concat(missing, ", "))
     elseif play.held and not play.paused then
-        lines[#lines + 1] = colored("waiting", "Paused while someone is buffering")
+        local lost, slow = {}, {}
+        for _, user in ipairs(snap.users) do
+            if user.match and user.lost then lost[#lost + 1] = escape(user.name, 32)
+            elseif user.match and user.buffering then slow[#slow + 1] = escape(user.name, 32) end
+        end
+        if #lost > 0 then
+            lines[#lines + 1] = colored("waiting", "Waiting for " .. table.concat(lost, ", ") .. " to reconnect")
+        end
+        if #slow > 0 then
+            lines[#lines + 1] = colored("waiting", "Waiting for " .. table.concat(slow, ", ") .. " to buffer")
+        end
     elseif play.paused and following() then
         lines[#lines + 1] = colored("dim", play.gate and "Press play when you are ready" or "Paused")
     end
@@ -780,30 +814,61 @@ local function toggle_panel()
     render()
 end
 
-local function menu()
+local menu
+
+local setting_names = {
+    {"gate", "Ready check"},
+    {"wait_lost", "Wait for lost connections"},
+    {"wait_buffering", "Wait for buffering"},
+}
+
+local function room_settings(selected)
+    if status ~= "on" or not snap or not snap.settings then return end
+    local labels = {}
+    for i, setting in ipairs(setting_names) do
+        labels[i] = setting[2] .. ": " .. (snap.settings[setting[1]] and "on" or "off")
+    end
+    labels[#labels + 1] = "Back"
+    input.select({
+        prompt = "Room settings:", items = labels, default_item = selected or 1,
+        submit = function(i)
+            local setting = setting_names[i]
+            if setting and snap and snap.settings then
+                local on = not snap.settings[setting[1]]
+                snap.settings[setting[1]] = on     -- the server's reply confirms it
+                send({type = "setting", name = setting[1], on = on})
+            end
+            mp.add_timeout(0.05, function()
+                if setting then room_settings(i) else menu() end
+            end)
+        end,
+    })
+end
+
+function menu()
     local items = {}
     local function add(label, action) items[#items + 1] = {label = label, action = action} end
     if status == "off" then
         if opts.server ~= "" and opts.room ~= "" and opts.name ~= "" then
-            add(("Join “%s” on %s as %s"):format(opts.room, opts.server, opts.name), join)
+            add(("Join “%s”"):format(opts.room), join)
+            add("Join another room", join_dialog)
+        else
+            add("Join a room", join_dialog)
         end
-        add("Join a room…", join_dialog)
     else
         local user = me()
         if status == "on" and user then
             add(user.ready and "I'm not ready" or "I'm ready", toggle_ready)
-            add("Chat…", say)
-            if snap.play.paused then add("Play without waiting for the others", force_play) end
+            add("Chat", say)
+            if room_paused() then add("Play anyway", force_play) end
             if user.file and not user.match then
-                add("Sync anyway: my file is the same video", function() send({type = "accept"}) end)
-                add("Switch the room to my file", function() send(with_position({type = "use_mine"})) end)
+                add("Sync anyway", function() send({type = "accept"}) end)
+                add("Use my file", function() send(with_position({type = "use_mine"})) end)
             end
-            add(snap.play.gate and "Stop waiting for everyone to be ready"
-                or "Wait for everyone to be ready before playing",
-                function() send({type = "gate", gate = not snap.play.gate}) end)
+            if snap.settings then add("Room settings", room_settings) end
         end
-        add("Join another room…", join_dialog)
-        add("Leave the room", function() disconnect() end)
+        add("Switch room", join_dialog)
+        add("Leave room", function() disconnect() end)
     end
     if not has_input or not input.select then
         -- The menu needs mpv 0.39; without it, do the most likely thing.
@@ -813,7 +878,7 @@ local function menu()
     local labels = {}
     for i, item in ipairs(items) do labels[i] = item.label end
     input.select({
-        prompt = "MPVSync:", items = labels,
+        prompt = "MPVSync " .. VERSION .. ":", items = labels,
         submit = function(i) mp.add_timeout(0.05, items[i].action) end,
     })
 end

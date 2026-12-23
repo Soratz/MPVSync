@@ -26,9 +26,10 @@ Play, pause, seek and speed are shared, and it starts when everyone is ready.
 - ✅ **Ready check.** See who is ready and who everyone is waiting for.
 - 💬 **Chat** on top of the video.
 - 🏃 **Join late** and land where the others are.
-- ⏳ **Buffering?** The room waits for whoever got stuck.
+- ⏳ **Buffering or connection lost?** The room waits for whoever got stuck.
 - 📺 **Next episode** starts once everyone has it open.
 - 🔌 **Reconnects** by itself.
+- 🎛️ **Room settings** to turn each kind of waiting on or off.
 - 🪶 **Small.** One script for mpv, one Python file for the server.
 
 ## 🚀 Quick start
@@ -68,16 +69,30 @@ Pause, seek and speed keys work as usual. To change a key, add for example
 - **Ready.** Pressing play marks you as ready; the video starts when everyone is.
   Pausing marks only you as not ready, so the room waits for you to come back.
   Saying you're not ready during playback pauses the video until you are again.
-  The menu can turn this off for the room, and then anyone can start playback.
 - **Joining late.** You jump to where the others are and start right away.
 - **Buffering.** If someone's stream stalls, the room waits, up to 30 seconds.
+- **Lost connections.** If someone's connection drops, the room pauses after 10
+  seconds and continues when they are back, from where they got stuck. After 5
+  minutes they are removed and the room stays paused.
+- **Not waiting.** <kbd>Alt</kbd>+<kbd>p</kbd> goes on without whoever is missing.
 - **Next episode.** When the video changes during playback, the room continues
   once everyone who was watching has the new one open.
 - **Different files.** Files match by name or size. Someone who just opened a file
   also matches by length, so different releases usually work. Otherwise you are
-  not synced, and the menu offers *Sync anyway* or *Switch the room to my file*.
+  not synced, and the menu offers *Sync anyway* or *Use my file* (for the whole room).
 - **Privacy.** The server and the room see your chosen name, the file's name,
   length and size, and your position. For streams the title is sent, not the URL.
+
+## 🎛️ Room settings
+
+<kbd>Alt</kbd>+<kbd>s</kbd> → *Room settings*. They apply to everyone in the room,
+anyone can change them, and they all start out on.
+
+| Setting | When it's off |
+| --- | --- |
+| Ready check | Anyone can start playback right away |
+| Wait for lost connections | The others keep watching when someone's connection drops |
+| Wait for buffering | The others keep watching when someone's stream stalls |
 
 ## 📦 The addon
 
@@ -132,6 +147,15 @@ script-message mpvsync-chat <text>
 
 The `user-data/mpvsync` property holds `status`, `room`, `ready`, `users`,
 `following` and `waiting`.
+
+## 🏷️ Versions
+
+The menu and the server's log show the version. A git hook sets it on every commit
+to `1.0.<number of commits>`. Turn it on once after cloning:
+
+```sh
+git config core.hooksPath .githooks
+```
 
 ## 🧪 Tests
 

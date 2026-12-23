@@ -11,6 +11,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 
@@ -19,6 +20,41 @@ SCRIPT = os.path.join(ROOT, "client", "mpvsync.lua")
 SERVER = os.path.join(ROOT, "server", "mpvsync_server.py")
 MPV = os.environ.get("MPV") or shutil.which("mpv")
 WINDOWS = os.name == "nt"
+
+
+class Network:
+    """Forwards connections to the server until it is cut."""
+
+    def __init__(self, port):
+        self.port = port
+        self.up = threading.Event()
+        self.up.set()
+        self.listener = socket.create_server(("127.0.0.1", 0))
+        self.address = self.listener.getsockname()[1]
+        threading.Thread(target=self.accept, daemon=True).start()
+
+    def accept(self):
+        while True:
+            try:
+                client = self.listener.accept()[0]
+            except OSError:
+                return
+            threading.Thread(target=self.connect, args=(client,), daemon=True).start()
+
+    def connect(self, client):
+        self.up.wait()
+        server = socket.create_connection(("127.0.0.1", self.port))
+        threading.Thread(target=self.forward, args=(client, server), daemon=True).start()
+        self.forward(server, client)
+
+    def forward(self, source, target):
+        try:
+            while data := source.recv(65536):
+                self.up.wait()                    # packets get lost, nobody is told
+                target.sendall(data)
+            target.shutdown(socket.SHUT_WR)
+        except OSError:
+            pass
 
 
 class Player:
@@ -123,8 +159,8 @@ class MpvTest(unittest.TestCase):
             [sys.executable, SERVER, "--port", str(self.port), "--host", "127.0.0.1"],
             stderr=subprocess.DEVNULL)
 
-    def player(self, name, *args, **kw):
-        player = Player(self.folder, self.port, name, *args, **kw)
+    def player(self, name, *args, port=None, **kw):
+        player = Player(self.folder, port or self.port, name, *args, **kw)
         self.addCleanup(player.close)
         return player
 
@@ -176,7 +212,8 @@ class MpvTest(unittest.TestCase):
 
         a.set("pause", True)
         self.until(lambda: b.get("pause"), "pause arrives")
-        self.until(lambda: abs(a.pos - b.pos) < 0.12, "same position while paused")
+        # Up to 0.1 s is left alone, and one more frame may be shown after that check.
+        self.until(lambda: abs(a.pos - b.pos) < 0.17, "same position while paused")
         paused_at = a.pos
         time.sleep(1)
         self.assertEqual(a.pos, paused_at)
@@ -281,6 +318,43 @@ class MpvTest(unittest.TestCase):
         time.sleep(0.5)
         self.assertFalse(a.get("pause"))
         self.assertGreater(a.pos, 0.5)
+
+    def lose_connection(self):
+        """Two players in sync, then the second one's network goes down."""
+        network = Network(self.port)
+        self.addCleanup(network.listener.close)
+        self.addCleanup(network.up.set)
+        a = self.player("Ann", self.videos["one"])
+        self.until(lambda: a.state.get("following"), "follows")
+        b = self.player("Bob", self.videos["one"], port=network.address)
+        self.until(lambda: b.state.get("following") and a.state["users"] == 2, "follows")
+        self.play(a, b)
+        time.sleep(1)
+        network.up.clear()
+        self.until(lambda: a.get("pause"), "the room waits", 16)
+        self.until(lambda: b.get("pause"), "the lost player stops too", 6)
+        self.assertLess(abs(a.pos - b.pos), 4)
+        return a, b, network
+
+    def test_waits_for_a_lost_connection(self):
+        a, b, network = self.lose_connection()
+        stopped = min(a.pos, b.pos)
+        time.sleep(2)
+        self.assertTrue(a.get("pause"))
+        network.up.set()
+        self.until(lambda: not a.get("pause") and not b.get("pause"), "both continue", 20)
+        self.assertLess(a.pos, stopped + 3)
+        self.assertTogether(a, b, 0.1)
+
+    def test_goes_on_without_a_lost_connection(self):
+        a, b, network = self.lose_connection()
+        a.command("script-binding", "mpvsync/force-play")
+        self.until(lambda: not a.get("pause"), "goes on")
+        time.sleep(2)
+        self.assertFalse(a.get("pause"))
+        network.up.set()
+        self.until(lambda: not b.get("pause"), "the lost player is back", 20)
+        self.assertTogether(a, b, 0.1)
 
     def test_server_restart(self):
         a, b = self.pair()

@@ -28,10 +28,12 @@ import ssl
 import time
 from collections import deque
 
-VERSION = "1.0.0"
+VERSION = "1.0.6"         # set by .githooks/pre-commit
 
 POLL_SECONDS = 25        # how long /poll waits before it answers "nothing new"
-USER_TIMEOUT = 20        # clients send a heartbeat every 5 s
+LOST_AFTER = 10          # clients send a heartbeat every 5 s
+USER_TIMEOUT = 20        # a silent user is removed after this long ...
+LOST_TIMEOUT = 300       # ... or this long if the room waits for them
 EMPTY_ROOM_TTL = 3600    # an empty room keeps its position this long
 MAX_HOLD = 30            # longest time one buffering user can hold up a room
 MAX_BODY = 64 * 1024
@@ -122,6 +124,8 @@ class User:
         self.match = False            # has the room's video open and follows it
         self.pos = None               # last reported position
         self.buffering_since = None
+        self.lost = False             # hasn't been heard from for a while
+        self.skipped = False          # the others chose to go on without them
 
 
 class Room:
@@ -135,11 +139,13 @@ class Room:
         self.rev = 1                  # grows when clients must adopt the position
         self.file = None
         self.paused = True
-        self.held = False             # paused for as long as someone buffers
+        self.held = False             # paused until someone is back or has buffered
         self.pos = 0.0                # position at time `at`
         self.at = now
         self.speed = 1.0
         self.gate = True              # play only starts when everyone is ready
+        self.wait_lost = True         # pause while someone's connection is lost
+        self.wait_buffering = True    # pause while someone's video is buffering
         self.waiting = False          # someone pressed play, not everyone is ready
         self.carry = set()            # users watching when the video changed
         self.events = deque(maxlen=MAX_EVENTS)
@@ -183,14 +189,21 @@ class Room:
             self.paused = True
             self.bump()
         held = not self.paused and any(
-            u.match and u.buffering_since is not None
-            and now - u.buffering_since < MAX_HOLD
-            for u in self.users.values())
+            self.waits_for(u, now) for u in self.users.values())
         if held != self.held:
             self.rebase(now)
             self.held = held
             self.bump()
         self.try_start(now)
+
+    def waits_for(self, user, now):
+        """Whether `user` is a reason to interrupt playback."""
+        if not user.match or user.skipped:
+            return False
+        if user.lost:
+            return self.wait_lost
+        return (self.wait_buffering and user.buffering_since is not None
+                and now - user.buffering_since < MAX_HOLD)
 
     def try_start(self, now):
         if not self.waiting or not self.users:
@@ -202,6 +215,7 @@ class Room:
         self.paused = False
         self.rev += 1
         self.bump()
+        self.refresh(now)
 
     # -- membership
 
@@ -227,6 +241,34 @@ class Room:
             self.empty_since = now
         self.say(user, "info", reason)
         self.refresh(now)
+
+    def lose(self, user, now):
+        """Nothing was heard from `user` for LOST_AFTER seconds."""
+        user.lost = True
+        user.buffering_since = None
+        self.say(user, "info", "lost connection")
+        self.refresh(now)
+
+    def seen(self, user, data, now):
+        """`user` sent a request."""
+        user.last_seen = now
+        if not user.lost:
+            return
+        pos = number(data.get("pos"), 0, 1e7)
+        if self.held and user.match and pos is not None \
+                and self.pos - 15 < pos < self.pos:
+            self.pos = pos            # go back to where they got stuck
+            self.rev += 1
+        user.lost = user.skipped = False
+        self.say(user, "info", "is back")
+        self.refresh(now)
+
+    def give_up(self, user, now):
+        """`user` didn't come back. Don't start playing all of a sudden."""
+        if user.match and user.lost and self.wait_lost and not user.skipped \
+                and (self.waiting or not self.paused):
+            self.stop(now)
+        self.leave(user, now, "didn't come back")
 
     # -- playback
 
@@ -263,13 +305,17 @@ class Room:
             self.say(user, "info", "started playback")
 
     def force_play(self, user, data, now):
-        if not self.paused:
+        if not self.paused and not self.held:
             return
-        self.rebase(now)
-        self.paused = False
-        self.waiting = False
-        self.rev += 1
+        for u in self.users.values():
+            u.skipped = u.lost or u.buffering_since is not None
+        if self.paused:
+            self.rebase(now)
+            self.paused = False
+            self.waiting = False
+            self.rev += 1
         self.say(user, "info", "started playback without waiting")
+        self.refresh(now)
 
     def pause(self, user, data, now):
         if self.paused:
@@ -398,13 +444,25 @@ class Room:
             "ready" if ready else "not ready", self.ready_count()))
         self.refresh(now)
 
-    def set_gate(self, user, data, now):
-        gate = bool(data.get("gate"))
-        if gate == self.gate:
+    SETTINGS = {
+        "gate": "ready check",
+        "wait_lost": "waiting for lost connections",
+        "wait_buffering": "waiting for buffering",
+    }
+
+    def set_setting(self, user, data, now):
+        name, on = data.get("name"), bool(data.get("on"))
+        if not isinstance(name, str) or name not in self.SETTINGS:
+            raise ApiError(400, "Unknown setting")
+        if getattr(self, name) == on:
             return
-        self.gate = gate
-        self.say(user, "info", "turned waiting for everyone %s" % ("on" if gate else "off"))
+        setattr(self, name, on)
+        self.say(user, "info", "turned %s %s" % (self.SETTINGS[name], "on" if on else "off"))
         self.refresh(now)
+
+    def set_gate(self, user, data, now):
+        """What addons before 1.0.6 send."""
+        self.set_setting(user, {"name": "gate", "on": data.get("gate")}, now)
 
     def chat(self, user, data, now):
         message = text(data.get("text"), 500)
@@ -418,6 +476,7 @@ class Room:
         if buffering == (user.buffering_since is not None):
             return
         user.buffering_since = now if buffering else None
+        user.skipped = False
         self.bump()
         was_held = self.held
         self.refresh(now)
@@ -429,6 +488,7 @@ class Room:
         "play": play, "force_play": force_play, "pause": pause, "seek": seek,
         "speed": set_speed, "file": set_file, "accept": accept,
         "use_mine": use_mine, "ready": set_ready, "gate": set_gate,
+        "setting": set_setting,
         "chat": chat, "status": status,
     }
 
@@ -448,11 +508,12 @@ class Room:
                 "gate": self.gate,
                 "waiting": self.waiting,
             },
+            "settings": {name: getattr(self, name) for name in self.SETTINGS},
             "file": self.file,
             "users": [{
                 "id": u.id, "name": u.name, "ready": u.ready, "match": u.match,
                 "file": u.file and u.file["name"],
-                "buffering": u.buffering_since is not None,
+                "buffering": u.buffering_since is not None, "lost": u.lost,
             } for u in self.users.values()],
             "events": list(self.events),
         }
@@ -471,7 +532,7 @@ class Server:
         found = self.sessions.get(token) if isinstance(token, str) else None
         if not found:
             raise ApiError(404, "Unknown session")
-        found[1].last_seen = time.monotonic()
+        found[0].seen(found[1], data, time.monotonic())
         return found
 
     async def join(self, data):
@@ -491,7 +552,7 @@ class Server:
         found = self.sessions.get(old) if isinstance(old, str) else None
         if found and found[0] is room:
             user = found[1]
-            user.last_seen = now
+            room.seen(user, data, now)
         else:
             if room is None:
                 if len(self.rooms) >= MAX_ROOMS:
@@ -526,10 +587,10 @@ class Server:
                 raise ApiError(404, "Unknown session")
         return room.snapshot(user, time.monotonic())
 
-    def drop(self, room, user, now, reason="left"):
+    def drop(self, room, user, now, timed_out=False):
         self.sessions.pop(user.token, None)
-        room.leave(user, now, reason)
-        log.info("%s %s %s", user.name, reason, room.name)
+        (room.give_up if timed_out else room.leave)(user, now)
+        log.info("%s %s %s", user.name, "timed out in" if timed_out else "left", room.name)
 
     async def housekeeping(self):
         while True:
@@ -542,8 +603,12 @@ class Server:
     def sweep(self, now):
         for key, room in list(self.rooms.items()):
             for user in list(room.users.values()):
-                if now - user.last_seen > USER_TIMEOUT:
-                    self.drop(room, user, now, "lost connection to")
+                silent = now - user.last_seen
+                waited_for = room.wait_lost and user.match and not user.skipped
+                if silent > (LOST_TIMEOUT if waited_for else USER_TIMEOUT):
+                    self.drop(room, user, now, timed_out=True)
+                elif silent > LOST_AFTER and not user.lost:
+                    room.lose(user, now)
             room.refresh(now)
             if not room.users and now - room.empty_since > EMPTY_ROOM_TTL:
                 del self.rooms[key]

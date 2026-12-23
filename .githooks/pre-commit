@@ -1,0 +1,41 @@
+#!/bin/sh
+# Sets the version in the addon and the server on every commit: 1.0.<commits>.
+# To start 1.1 or 2.0, change the first two numbers in the server file.
+# Turn on once per clone: git config core.hooksPath .githooks
+set -e
+
+server=server/mpvsync_server.py
+addon=client/mpvsync.lua
+
+# version_in <revision>: the version in the server file, "" is what's staged
+version_in() {
+    git show "$1:$server" 2>/dev/null | sed -n 's/^VERSION = "\([0-9.]*\)".*/\1/p'
+}
+
+base=$(version_in "" | cut -d. -f1,2)
+[ -n "$base" ] || { echo "pre-commit: no VERSION in $server" >&2; exit 1; }
+
+number=$(($(git rev-list --count HEAD 2>/dev/null || echo 0) + 1))
+# Amending doesn't add a commit; still never use a number twice.
+last=$(version_in HEAD | cut -d. -f3)
+[ "$number" -gt "${last:-0}" ] || number=$((last + 1))
+version=$base.$number
+
+set_version() {
+    sed "s/^\(local \)\{0,1\}VERSION = \"[0-9.]*\"/\1VERSION = \"$version\"/"
+}
+
+for file in "$server" "$addon"; do
+    # Change the staged copy and the one on disk separately, so that edits which
+    # aren't staged stay out of the commit.
+    entry=$(git ls-files --stage -- "$file")
+    [ -n "$entry" ] || continue
+    blob=$(git show ":$file" | set_version | git hash-object -w --stdin)
+    git update-index --cacheinfo "${entry%% *},$blob,$file"
+    if [ -f "$file" ]; then
+        set_version <"$file" >"$file.tmp"
+        cat "$file.tmp" >"$file"      # keeps the file's permissions
+        rm "$file.tmp"
+    fi
+done
+echo "MPVSync $version"

@@ -113,6 +113,44 @@ class RoomTest(unittest.TestCase):
         self.room.refresh(21 + srv.MAX_HOLD)
         self.assertFalse(self.room.held)
 
+    def test_waits_for_a_lost_connection(self):
+        self.start()
+        self.room.lose(self.b, 20)
+        self.assertTrue(self.room.held and not self.room.paused)
+        self.assertEqual(self.room.position(100), 20)
+        self.room.seen(self.b, {"pos": 14}, 100)       # goes back to where Bob was
+        self.assertFalse(self.room.held)
+        self.assertEqual(self.room.position(101), 15)
+        self.room.lose(self.b, 111)
+        self.room.seen(self.b, {"pos": 900}, 200)      # Bob went on alone
+        self.assertEqual(self.room.position(200), 25)
+
+    def test_going_on_without_a_lost_user(self):
+        self.start()
+        self.room.lose(self.b, 20)
+        self.room.force_play(self.a, {}, 30)
+        self.assertFalse(self.room.held)
+        self.assertEqual(self.room.position(31), 21)
+        self.room.seen(self.b, {"pos": 15}, 40)        # doesn't pull the others back
+        self.assertEqual(self.room.position(40), 30)
+        self.room.lose(self.b, 50)                     # waits again the next time
+        self.assertTrue(self.room.held)
+
+    def test_settings(self):
+        self.start()
+        self.room.set_setting(self.a, {"name": "wait_lost", "on": False}, 1)
+        self.room.set_setting(self.a, {"name": "wait_buffering", "on": False}, 1)
+        self.room.lose(self.b, 20)
+        self.room.status(self.a, {"buffering": True}, 20)
+        self.assertFalse(self.room.held)
+        self.room.set_setting(self.a, {"name": "wait_lost", "on": True}, 21)
+        self.assertTrue(self.room.held)
+        self.room.set_setting(self.a, {"name": "wait_lost", "on": False}, 22)
+        self.assertFalse(self.room.held)
+        for name in ("users", "__class__", None, []):
+            with self.assertRaises(srv.ApiError):
+                self.room.set_setting(self.a, {"name": name, "on": True}, 1)
+
     def test_late_joiner_follows_and_counts_as_ready(self):
         self.start()
         c = self.room.join("Cem", 30)
@@ -166,7 +204,8 @@ class RoomTest(unittest.TestCase):
         for name, handler in srv.Room.ACTIONS.items():
             for j in junk:
                 data = dict.fromkeys(
-                    ["pos", "at", "speed", "file", "ready", "gate", "text", "buffering"], j)
+                    ["pos", "at", "speed", "file", "ready", "gate", "text", "buffering",
+                     "name", "on"], j)
                 for d in (data, dict(data, file={"name": j, "duration": j, "size": j})):
                     try:
                         handler(self.room, self.a, d, 1)
@@ -234,6 +273,26 @@ class HttpTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(status, 404)
         self.server.sweep(user.last_seen + 2 * srv.EMPTY_ROOM_TTL + 60)
         self.assertEqual(self.server.rooms, {})
+
+    async def test_lost_user_is_waited_for_and_then_removed(self):
+        users = []
+        for name in "AB":
+            token = (await self.join(name))["token"]
+            await self.post("/action", {"token": token, "type": "file", "file": video()})
+            await self.post("/action", {"token": token, "type": "play"})
+            users.append(self.server.sessions[token][1])
+        room = self.server.rooms["r"]
+        a, b = users
+        self.assertFalse(room.paused)
+        seen = b.last_seen
+        a.last_seen = seen + 1000
+        self.server.sweep(seen + srv.LOST_AFTER + 1)
+        self.assertTrue(b.lost and room.held)
+        self.server.sweep(seen + srv.LOST_TIMEOUT - 1)
+        self.assertEqual(len(room.users), 2)
+        self.server.sweep(seen + srv.LOST_TIMEOUT + 1)
+        self.assertEqual(len(room.users), 1)
+        self.assertTrue(room.paused)               # doesn't start by surprise
 
     async def test_bad_requests(self):
         self.assertIn(b" 200 ", await self.raw(b"GET / HTTP/1.1\r\n\r\n"))
