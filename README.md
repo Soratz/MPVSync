@@ -28,7 +28,12 @@ remembers its position for an hour.
 
 ## Client
 
-Copy `mpvsync.lua` into mpv's `scripts` folder:
+On Windows, download [install.bat](https://raw.githubusercontent.com/Soratz/MPVSync/main/install.bat)
+(right-click, *Save link as*) and double-click it. It works on its own or from a
+copy of this repo, and running it again updates the addon. If your mpv has a
+`portable_config` folder, drag `mpv.exe` onto `install.bat` instead.
+
+To install by hand, copy `mpvsync.lua` into mpv's `scripts` folder:
 
 | System | Folder |
 | --- | --- |
@@ -37,8 +42,8 @@ Copy `mpvsync.lua` into mpv's `scripts` folder:
 | Linux, macOS | `~/.config/mpv/scripts/` |
 
 Open a video, press **Alt+s** and choose *Join a room*. The server, room and name
-are remembered. To set them permanently or join at startup, copy `mpvsync.conf`
-into the `script-opts` folder next to `scripts` and edit it.
+are remembered. To set them permanently or join at startup, edit `mpvsync.conf` in
+the `script-opts` folder next to `scripts` (copy it there if you installed by hand).
 
 | Key | |
 | --- | --- |
