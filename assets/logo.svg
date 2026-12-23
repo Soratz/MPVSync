@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 256 256" role="img" aria-label="MPVSync logo: two play buttons merging into one">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#4c1d95"/>
+      <stop offset="1" stop-color="#1e1036"/>
+    </linearGradient>
+    <linearGradient id="left" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#67e8f9"/>
+      <stop offset="1" stop-color="#0ea5e9"/>
+    </linearGradient>
+    <linearGradient id="right" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#f9a8d4"/>
+      <stop offset="1" stop-color="#ec4899"/>
+    </linearGradient>
+    <path id="play" d="M50 82 Q50 60 69 71 L147 116 Q167 128 147 140 L69 185 Q50 196 50 174 Z"/>
+    <clipPath id="first"><use xlink:href="#play"/></clipPath>
+  </defs>
+  <rect width="256" height="256" rx="58" fill="url(#bg)"/>
+  <use xlink:href="#play" fill="url(#left)"/>
+  <use xlink:href="#play" x="50" fill="url(#right)"/>
+  <g clip-path="url(#first)"><use xlink:href="#play" x="50" fill="#ffffff"/></g>
+</svg>
