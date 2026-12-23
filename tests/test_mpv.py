@@ -184,6 +184,16 @@ class MpvTest(unittest.TestCase):
         a.command("seek", 10, "absolute+exact")          # while paused
         self.until(lambda: abs(b.pos - 10) < 0.12, "seek while paused arrives")
 
+    def test_not_ready_pauses_everyone(self):
+        a, b = self.pair()
+        self.play(a, b)
+        b.command("script-message", "mpvsync-ready", "no")
+        self.until(lambda: a.get("pause") and b.get("pause"), "both pause")
+        self.assertEqual(a.state["ready"], 1)
+        b.command("script-message", "mpvsync-ready", "yes")
+        self.until(lambda: not a.get("pause") and not b.get("pause"), "both continue")
+        self.assertTogether(a, b, 0.1)
+
     def test_frame_step_is_not_play(self):
         a, b = self.pair()
         for _ in range(5):

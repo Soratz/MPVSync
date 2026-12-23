@@ -279,15 +279,18 @@ class Room:
         # The client measured this after it paused, so it doesn't age.
         here = self.position(now)
         pos = number(data.get("pos"), 0, 1e7)
-        self.rebase(now, pos if user.match and pos is not None
-                    and abs(pos - here) < 3 else here)
+        self.stop(now, pos if user.match and pos is not None
+                  and abs(pos - here) < 3 else here)
+        user.ready = False
+        self.say(user, "info", "paused at " + clock(self.pos))
+
+    def stop(self, now, pos=None):
+        self.rebase(now, pos)
         self.paused = True
         self.held = False
         self.waiting = False
         self.carry.clear()
-        user.ready = False
         self.rev += 1
-        self.say(user, "info", "paused at " + clock(self.pos))
 
     def seek(self, user, data, now):
         pos = number(data.get("pos"), 0, 1e7)
@@ -388,6 +391,9 @@ class Room:
         if ready == user.ready:
             return
         user.ready = ready
+        if self.gate and not ready and not self.paused:
+            self.stop(now)
+            self.waiting = True       # continue as soon as they are ready again
         self.say(user, "info", "is %s (%s)" % (
             "ready" if ready else "not ready", self.ready_count()))
         self.refresh(now)

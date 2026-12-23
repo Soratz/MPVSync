@@ -49,6 +49,18 @@ class RoomTest(unittest.TestCase):
         self.room.play(self.b, {}, 2)
         self.assertFalse(self.room.paused)
 
+    def test_not_ready_pauses_until_ready_again(self):
+        self.start()
+        self.room.set_ready(self.b, {"ready": False}, 10)
+        self.assertTrue(self.room.paused and self.room.waiting)
+        self.assertEqual(self.room.position(50), 10)
+        self.room.set_ready(self.b, {"ready": True}, 50)
+        self.assertFalse(self.room.paused)
+        self.assertEqual(self.room.position(51), 11)
+        self.room.set_gate(self.a, {"gate": False}, 60)
+        self.room.set_ready(self.b, {"ready": False}, 60)
+        self.assertFalse(self.room.paused)
+
     def test_starts_when_the_last_unready_user_leaves(self):
         self.open(self.a)
         self.room.play(self.a, {}, 1)
