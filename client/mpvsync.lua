@@ -8,7 +8,7 @@
 -- open and returns when something in the room changes; another (/action) is made
 -- whenever this user does something. Each reply is a full snapshot of the room.
 
-local VERSION = "1.0.8"   -- set by .githooks/pre-commit
+local VERSION = "1.0.9"   -- set by .githooks/pre-commit
 
 local mp = require "mp"
 local msg = require "mp.msg"
@@ -102,18 +102,18 @@ local function to_json(value)
     return (s:gsub("[\128-\255]", "?"))
 end
 
-local function base_url()
-    local url = opts.server:gsub("%s", ""):gsub("/+$", "")
+local function base_url(server)
+    local url = server:gsub("%s", ""):gsub("/+$", "")
     if not url:find("^https?://") then url = "http://" .. url end
     return url
 end
 
-local function curl_args(path, body, timeout, discard_output)
+local function curl_args(server, path, body, timeout, discard_output)
     local args = {
         opts.curl, "-q", "-g", discard_output and "-s" or "-sS", "--proto", "=http,https",
         "--connect-timeout", "8", "--max-time", tostring(timeout),
         "-H", "Content-Type: application/json", "--data-raw", to_json(body),
-        base_url() .. path,
+        base_url(server) .. path,
     }
     if discard_output then
         args[#args + 1] = "-o"
@@ -126,16 +126,17 @@ local function curl_args(path, body, timeout, discard_output)
 end
 
 -- callback(reply, nil, timing) or callback(nil, error, http_code)
-local function request(path, body, timeout, callback)
+-- With `server` it is a question to that server, apart from the current session.
+local function request(path, body, timeout, callback, server)
     local started_in = gen
     local handle
     handle = mp.command_native_async({
-        name = "subprocess", args = curl_args(path, body, timeout),
+        name = "subprocess", args = curl_args(server or opts.server, path, body, timeout),
         playback_only = false, capture_stdout = true, capture_stderr = true,
     }, function(ok, res, err)
         local received = mp.get_time()
         if handle then requests[handle] = nil end
-        if started_in ~= gen then return end
+        if not server and started_in ~= gen then return end
         if not ok or not res or res.error_string == "init" then
             callback(nil, "could not run curl" .. (err and (": " .. tostring(err)) or ""))
             return
@@ -148,7 +149,7 @@ local function request(path, body, timeout, callback)
             callback(nil, reason ~= "" and reason or "connection failed")
             return
         end
-        last_reply, gave_notice = received, false
+        if not server then last_reply, gave_notice = received, false end
         local reply = utils.parse_json(text)
         if code ~= 200 or type(reply) ~= "table" then
             callback(nil, type(reply) == "table" and reply.error
@@ -158,7 +159,7 @@ local function request(path, body, timeout, callback)
         callback(reply, nil, {received = received, pre = tonumber(pre) or 0,
             start = tonumber(start) or 0, total = tonumber(total) or 0})
     end)
-    if handle then requests[handle] = true end
+    if handle and not server then requests[handle] = true end
 end
 
 -- The server puts its clock in every reply. curl reports when the request was
@@ -474,7 +475,7 @@ local function disconnect(quiet)
         -- Detached, so that it also gets sent when mpv is closing. The process then
         -- shares mpv's terminal, so it must not print anything.
         mp.command_native({name = "subprocess", detach = true, playback_only = false,
-            args = curl_args("/action", {type = "leave", token = token}, 5, true)})
+            args = curl_args(opts.server, "/action", {type = "leave", token = token}, 5, true)})
     end
     stop_requests()
     status, token, snap = "off", nil, nil
@@ -498,7 +499,10 @@ function connect()
                     status = "off"
                     token, snap = nil, nil
                     render()
-                    ask_password()
+                    ask_password(opts.password ~= "", function(password)
+                        opts.password = password
+                        connect()
+                    end)
                 elseif info and info >= 400 and info < 500 then
                     status, token, snap = "off", nil, nil
                     toast("Could not join: " .. err, "error")
@@ -776,38 +780,108 @@ local function save_last()
     file:close()
 end
 
-local function join()
-    if opts.server == "" or opts.room == "" or opts.name == "" then
+-- `target` may have a server, password, room and name; the rest stays as it is.
+local function join(target)
+    target = target or {}
+    local server = target.server or opts.server
+    local room, name = target.room or opts.room, target.name or opts.name
+    if server == "" or room == "" or name == "" then
         toast("Server, room and name are required", "error")
         return
     end
-    disconnect(true)
+    disconnect(true)   -- before anything changes, so that the old server hears of it
+    if target.password then
+        opts.password = target.password
+    elseif opts.server ~= "" and server ~= opts.server then
+        opts.password = ""   -- it belongs to the other server
+    end
+    opts.server, opts.room, opts.name = server, room, name
     save_last()
     retry_delay = 1
     connect()
 end
 
-function ask_password()
-    toast("This server needs a password" .. (opts.password ~= "" and " (the current one is wrong)" or ""), "error")
+function ask_password(was_wrong, callback)
+    toast("This server needs a password" .. (was_wrong and " (that one is wrong)" or ""), "error")
     if not has_input then return end
     ask("Password: ", nil, function(password)
-        if password == "" then return end
-        opts.password = password
-        join()
+        if password ~= "" then callback(password) end
+    end, at_top())
+end
+
+local choose_server
+
+local function ask_name(target)
+    ask("Your name: ", opts.name, function(name)
+        target.name = name
+        join(target)
+    end, at_top())
+end
+
+local function ask_room(target)
+    ask("Room: ", opts.room, function(room)
+        target.room = room
+        ask_name(target)
+    end, at_top())
+end
+
+local function choose_room(target, rooms)
+    local items = {}
+    local function add(label, action) items[#items + 1] = {label = label, action = action} end
+    for _, room in ipairs(rooms) do
+        local here = status == "on" and snap and target.server == opts.server and room.name == snap.room
+        if not here then
+            add(("%s  (%s)"):format(room.name, room.users == 0 and "empty"
+                or room.users == 1 and "1 person" or room.users .. " people"), function()
+                target.room = room.name
+                ask_name(target)
+            end)
+        end
+    end
+    add("New room", function() ask_room(target) end)
+    add("Other server", function() choose_server() end)
+    local labels = {}
+    for i, item in ipairs(items) do labels[i] = item.label end
+    input.select({
+        prompt = "Rooms:", items = labels,
+        submit = function(i) mp.add_timeout(0.05, items[i].action) end,
+    })
+end
+
+local function list_rooms(target)
+    local slow = mp.add_timeout(1, function() toast("Connecting to " .. target.server .. "…") end)
+    request("/rooms", {password = target.password}, 10, function(reply, err, code)
+        slow:kill()
+        if reply and type(reply.rooms) == "table" and input.select then
+            choose_room(target, reply.rooms)
+        elseif reply or code == 404 then
+            ask_room(target)   -- the server or mpv is too old for a list
+        elseif code == 401 then
+            ask_password(target.password ~= "", function(password)
+                target.password = password
+                list_rooms(target)
+            end)
+        else
+            toast("Could not connect: " .. err, "error")
+            choose_server(target.server)
+        end
+    end, target.server)
+end
+
+function choose_server(default)
+    ask("Server (host:port): ", default or opts.server, function(server)
+        if server == "" then return end
+        local known = opts.server == "" or server == opts.server
+        list_rooms({server = server, password = known and opts.password or ""})
     end, at_top())
 end
 
 local function join_dialog()
-    ask("Server (host:port): ", opts.server, function(server)
-        opts.server = server
-        ask("Room: ", opts.room, function(room)
-            opts.room = room
-            ask("Your name: ", opts.name, function(name)
-                opts.name = name
-                join()
-            end, at_top())
-        end, at_top())
-    end, at_top())
+    if opts.server == "" or not has_input then
+        choose_server()
+    else
+        list_rooms({server = opts.server, password = opts.password})
+    end
 end
 
 local function require_room(action)
@@ -942,7 +1016,7 @@ function menu()
     local function add(label, action) items[#items + 1] = {label = label, action = action} end
     if status == "off" then
         if opts.server ~= "" and opts.room ~= "" and opts.name ~= "" then
-            add(("Join “%s”"):format(opts.room), join)
+            add(("Join “%s”"):format(opts.room), function() join() end)
             add("Join another room", join_dialog)
         else
             add("Join a room", join_dialog)
@@ -987,10 +1061,8 @@ mp.add_key_binding("Alt+u", "panel", toggle_panel)
 
 -- For input.conf and other scripts: script-message mpvsync-join room name server
 mp.register_script_message("mpvsync-join", function(room, name, server)
-    if room and room ~= "" then opts.room = room end
-    if name and name ~= "" then opts.name = name end
-    if server and server ~= "" then opts.server = server end
-    join()
+    local function given(text) return text ~= "" and text or nil end
+    join({room = given(room), name = given(name), server = given(server)})
 end)
 mp.register_script_message("mpvsync-leave", function() disconnect() end)
 mp.register_script_message("mpvsync-offset", function(text) set_offset(text or "") end)

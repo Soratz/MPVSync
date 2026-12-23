@@ -48,7 +48,8 @@ python mpvsync_server.py --port 8765 --password secret
 [installing by hand](#installing-by-hand).
 
 **3. Everyone opens the video**, presses <kbd>Alt</kbd>+<kbd>s</kbd> and chooses
-*Join a room*. Enter the server as `address:8765` and agree on a room name.
+*Join a room*. Enter the server as `address:8765`, then pick a room from the list or
+make a new one.
 
 Press play when you're ready. 🍿
 
@@ -145,7 +146,11 @@ a VPN such as ZeroTier, Tailscale or WireGuard.
 > Everyone then enters `https://your.host` as the server.
 
 Rooms are created when someone joins and are kept in memory only. An empty room
-remembers its position for an hour.
+remembers its position and is deleted 15 minutes after the last person left; change
+that with `--room-timeout <minutes>`.
+
+Everyone who knows the password can see the names of all rooms and how many people
+are in them. Without a password, that is anyone who can reach the server.
 
 ### Updating
 

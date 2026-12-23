@@ -366,6 +366,24 @@ class HttpTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(room.users), 1)
         self.assertTrue(room.paused)               # doesn't start by surprise
 
+    async def test_listing_rooms(self):
+        self.assertEqual((await self.post("/rooms", {"password": "no"}))[0], 401)
+        ask = {"password": "pässword"}
+        self.assertEqual(await self.post("/rooms", ask), (200, {"rooms": []}))
+        for room, name in (("Kino ğ", "A"), ("busy", "A"), ("busy", "B")):
+            await self.post("/join", dict(ask, room=room, name=name))
+        a = await self.join("A")
+        await self.post("/action", {"token": a["token"], "type": "leave"})
+        self.assertEqual((await self.post("/rooms", ask))[1]["rooms"], [
+            {"name": "busy", "users": 2}, {"name": "Kino ğ", "users": 1}, {"name": "R", "users": 0}])
+        empty_since = self.server.rooms["r"].empty_since
+        for room, user in self.server.sessions.values():
+            user.last_seen = empty_since + srv.EMPTY_ROOM_TTL
+        self.server.sweep(empty_since + srv.EMPTY_ROOM_TTL - 1)
+        self.assertEqual(len(self.server.rooms), 3)
+        self.server.sweep(empty_since + srv.EMPTY_ROOM_TTL + 1)
+        self.assertEqual(sorted(self.server.rooms), ["busy", "kino ğ"])
+
     async def test_bad_requests(self):
         self.assertIn(b" 200 ", await self.raw(b"GET / HTTP/1.1\r\n\r\n"))
         self.assertIn(b" 400 ", await self.raw(b"nonsense\r\n\r\n"))

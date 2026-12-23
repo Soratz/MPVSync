@@ -11,8 +11,9 @@ Clients send JSON over HTTP:
     POST /join    enter a room, or resume a session after a dropped connection
     POST /action  play, pause, seek, ready, chat, ...
     POST /poll    wait until the room changes (long poll)
+    POST /rooms   list the rooms
 
-Every reply is a full snapshot of the room, so a client that misses an update
+Every reply but the list is a full snapshot of the room, so a client that misses an update
 only has to ask again.
 """
 
@@ -28,17 +29,18 @@ import ssl
 import time
 from collections import deque
 
-VERSION = "1.0.8"         # set by .githooks/pre-commit
+VERSION = "1.0.9"         # set by .githooks/pre-commit
 
 POLL_SECONDS = 25        # how long /poll waits before it answers "nothing new"
 LOST_AFTER = 10          # clients send a heartbeat every 5 s
 USER_TIMEOUT = 20        # a silent user is removed after this long ...
 LOST_TIMEOUT = 300       # ... or this long if the room waits for them
-EMPTY_ROOM_TTL = 3600    # an empty room keeps its position this long
+EMPTY_ROOM_TTL = 15 * 60 # an empty room is deleted after this long
 MAX_HOLD = 30            # longest time one buffering user can hold up a room
 MAX_BODY = 64 * 1024
 MAX_HEADERS = 16 * 1024
 MAX_ROOMS = 1000
+MAX_LISTED = 200
 MAX_USERS = 50
 MAX_EVENTS = 50
 
@@ -553,8 +555,9 @@ class Room:
 # -------------------------------------------------------------------- server
 
 class Server:
-    def __init__(self, password=""):
+    def __init__(self, password="", room_ttl=EMPTY_ROOM_TTL):
         self.password = password
+        self.room_ttl = room_ttl
         self.rooms = {}
         self.sessions = {}            # token -> (room, user)
 
@@ -566,12 +569,21 @@ class Server:
         found[0].seen(found[1], data, time.monotonic())
         return found
 
-    async def join(self, data):
+    def check_password(self, data):
         password = data.get("password")
         password = password if isinstance(password, str) else ""
         if self.password and not hmac.compare_digest(
                 password.encode("utf-8", "replace"), self.password.encode("utf-8")):
             raise ApiError(401, "Wrong password")
+
+    async def list_rooms(self, data):
+        self.check_password(data)
+        rooms = [{"name": r.name, "users": len(r.users)} for r in self.rooms.values()]
+        rooms.sort(key=lambda r: (-r["users"], r["name"].casefold()))
+        return {"rooms": rooms[:MAX_LISTED]}
+
+    async def join(self, data):
+        self.check_password(data)
         name, room_name = text(data.get("name"), 32), text(data.get("room"), 64)
         if not name or not room_name:
             raise ApiError(400, "A room and a name are required")
@@ -646,8 +658,9 @@ class Server:
                     if user.id not in room.users:
                         del self.sessions[user.token]
             room.refresh(now)
-            if not room.users and now - room.empty_since > EMPTY_ROOM_TTL:
+            if not room.users and now - room.empty_since > self.room_ttl:
                 del self.rooms[key]
+                log.info("deleted empty room %s", room.name)
 
     # -- HTTP
 
@@ -656,7 +669,7 @@ class Server:
         if path == "/" and method == "GET":
             return 200, {"mpvsync": VERSION}
         handler = {"/join": self.join, "/action": self.action,
-                   "/poll": self.poll}.get(path)
+                   "/poll": self.poll, "/rooms": self.list_rooms}.get(path)
         if handler is None:
             raise ApiError(404, "Not found")
         if method != "POST":
@@ -728,7 +741,7 @@ async def run(args):
     if args.cert:
         tls = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH)
         tls.load_cert_chain(args.cert, args.key)
-    server = Server(args.password)
+    server = Server(args.password, args.room_timeout * 60)
     listener = await server.start(args.host or None, args.port, tls)
     log.info("MPVSync %s listening on port %d (%s, %s)", VERSION, args.port,
              "TLS" if tls else "no TLS",
@@ -747,6 +760,9 @@ def main():
     parser.add_argument("--port", type=int, default=8765)
     parser.add_argument("--password", default=os.environ.get("MPVSYNC_PASSWORD", ""),
                         help="required to join (or set MPVSYNC_PASSWORD)")
+    parser.add_argument("--room-timeout", type=float, metavar="MINUTES",
+                        default=EMPTY_ROOM_TTL / 60,
+                        help="delete a room this long after the last person left (default: 15)")
     parser.add_argument("--cert", help="TLS certificate chain (PEM)")
     parser.add_argument("--key", help="TLS private key (PEM)")
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s",
