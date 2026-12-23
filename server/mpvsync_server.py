@@ -29,7 +29,7 @@ import ssl
 import time
 from collections import deque
 
-VERSION = "1.0.9"         # set by .githooks/pre-commit
+VERSION = "1.0.10"         # set by .githooks/pre-commit
 
 POLL_SECONDS = 25        # how long /poll waits before it answers "nothing new"
 LOST_AFTER = 10          # clients send a heartbeat every 5 s
@@ -223,6 +223,22 @@ class Room:
 
     # -- membership
 
+    def unique_name(self, name, user=None):
+        taken = {u.name.casefold() for u in self.users.values() if u is not user}
+        unique, n = name, 2
+        while unique.casefold() in taken:
+            unique, n = "%s (%d)" % (name, n), n + 1
+        return unique
+
+    def rename(self, user, data, now):
+        name = text(data.get("name"), 32)
+        if not name:
+            raise ApiError(400, "A name is required")
+        user.asked_name, unique = name, self.unique_name(name, user)
+        if unique != user.name:
+            self.say(user, "info", "is now called " + unique)
+            user.name = unique
+
     def join(self, name, now):
         # Someone whose player crashed comes back as a new session. They take their
         # old place, or the room would go on waiting for the player that crashed.
@@ -237,11 +253,7 @@ class Room:
                 return user
         if len(self.users) >= MAX_USERS:
             raise ApiError(403, "This room is full")
-        taken = {u.name.casefold() for u in self.users.values()}
-        unique, n = name, 2
-        while unique.casefold() in taken:
-            unique, n = "%s (%d)" % (name, n), n + 1
-        user = User(self.next_uid, unique, now)
+        user = User(self.next_uid, self.unique_name(name), now)
         user.asked_name = name
         self.next_uid += 1
         self.users[user.id] = user
@@ -521,7 +533,7 @@ class Room:
         "play": play, "force_play": force_play, "pause": pause, "seek": seek,
         "speed": set_speed, "file": set_file, "accept": accept,
         "use_mine": use_mine, "ready": set_ready, "gate": set_gate,
-        "setting": set_setting,
+        "setting": set_setting, "rename": rename,
         "chat": chat, "status": status,
     }
 

@@ -29,7 +29,7 @@ call :get mpvsync.conf "%TARGET%\script-opts\mpvsync.conf" || goto :failed
 
 :done
 echo.
-echo Done. Restart mpv, open a video and press Alt+S to join a room.
+echo Done. Restart mpv, open a video and press Tab to join a room.
 echo.
 pause
 exit /b 0

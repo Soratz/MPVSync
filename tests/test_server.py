@@ -257,6 +257,15 @@ class RoomTest(unittest.TestCase):
     def test_names_are_unique(self):
         self.assertEqual(self.room.join("ann", 0).name, "ann (2)")
 
+    def test_rename(self):
+        self.room.rename(self.b, {"name": " Can "}, 0)
+        self.assertEqual((self.b.name, self.b.asked_name), ("Can", "Can"))
+        self.assertEqual(self.room.events[-1]["name"], "Bob")
+        self.room.rename(self.b, {"name": "ann"}, 0)
+        self.assertEqual(self.b.name, "ann (2)")
+        self.room.rename(self.a, {"name": "ANN"}, 0)
+        self.assertEqual(self.a.name, "ANN")
+
     def test_garbage_does_not_break_anything(self):
         junk = [None, True, "x", float("nan"), float("inf"), 10**400, [], {}, -5]
         for name, handler in srv.Room.ACTIONS.items():

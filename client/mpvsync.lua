@@ -1,6 +1,6 @@
 -- MPVSync: watch videos in sync with other people through an MPVSync server.
 --
--- Install: copy this file to mpv's "scripts" folder. Press Alt+s in mpv.
+-- Install: copy this file to mpv's "scripts" folder. Press Tab in mpv.
 -- Settings: script-opts/mpvsync.conf. Documentation: README.md.
 --
 -- mpv's Lua has no sockets, so the script talks HTTP through curl, which is part
@@ -8,7 +8,7 @@
 -- open and returns when something in the room changes; another (/action) is made
 -- whenever this user does something. Each reply is a full snapshot of the room.
 
-local VERSION = "1.0.9"   -- set by .githooks/pre-commit
+local VERSION = "1.0.10"   -- set by .githooks/pre-commit
 
 local mp = require "mp"
 local msg = require "mp.msg"
@@ -21,6 +21,7 @@ local opts = {
     name = "",
     password = "",
     autoconnect = false,  -- join at startup (needs server, room and name)
+    menu_key = "TAB",
     panel = "auto",       -- user list: auto (while paused), always, never
     notify = true,        -- show who paused, jumped, joined, ...
     notify_seconds = 5,
@@ -390,7 +391,7 @@ local function receive(new)
         if warned_file ~= snap.file.name then
             warned_file = snap.file.name
             toast("The room is watching a different file: " .. snap.file.name, "error")
-            toast("Open it, or press the menu key (Alt+s) for other options")
+            toast("Open it, or press " .. opts.menu_key .. " for other options")
         end
     elseif user and user.match then
         warned_file = nil
@@ -415,11 +416,15 @@ function pump()
     if inflight or status ~= "on" or #queue == 0 then return end
     inflight = table.remove(queue, 1)
     inflight.token = token
-    request("/action", inflight, 10, function(reply, err, info)
+    local sent = inflight
+    request("/action", sent, 10, function(reply, err, info)
         inflight = nil
         if reply then
             measure_clock(reply, info)
             receive(reply)
+            pump()
+        elseif info == 400 and sent.type == "rename" then
+            toast("This server is too old for that. Your name changes when you join again.")
             pump()
         elseif info and info >= 400 and info < 500 and info ~= 404 then
             msg.error("the server rejected an action: " .. err)
@@ -762,6 +767,8 @@ end
 local saved_path = mp.get_property("options/config") ~= "no"
     and mp.command_native({"expand-path", "~~home/mpvsync-last.json"})
 
+local name_known = true   -- false if it's only a guess
+
 local function load_last()
     local file = saved_path and io.open(saved_path, "r")
     local last = file and utils.parse_json(file:read("*a") or "")
@@ -770,7 +777,10 @@ local function load_last()
     for _, key in ipairs({"server", "room", "name"}) do
         if opts[key] == "" and type(last[key]) == "string" then opts[key] = last[key] end
     end
-    if opts.name == "" then opts.name = os.getenv("USERNAME") or os.getenv("USER") or "" end
+    if opts.name == "" then
+        name_known = false
+        opts.name = os.getenv("USERNAME") or os.getenv("USER") or ""
+    end
 end
 
 local function save_last()
@@ -796,6 +806,7 @@ local function join(target)
         opts.password = ""   -- it belongs to the other server
     end
     opts.server, opts.room, opts.name = server, room, name
+    name_known = true
     save_last()
     retry_delay = 1
     connect()
@@ -811,7 +822,9 @@ end
 
 local choose_server
 
-local function ask_name(target)
+-- Only asks the first time; later it can be changed in the settings.
+local function join_with_name(target)
+    if name_known then return join(target) end
     ask("Your name: ", opts.name, function(name)
         target.name = name
         join(target)
@@ -821,7 +834,7 @@ end
 local function ask_room(target)
     ask("Room: ", opts.room, function(room)
         target.room = room
-        ask_name(target)
+        join_with_name(target)
     end, at_top())
 end
 
@@ -834,7 +847,7 @@ local function choose_room(target, rooms)
             add(("%s  (%s)"):format(room.name, room.users == 0 and "empty"
                 or room.users == 1 and "1 person" or room.users .. " people"), function()
                 target.room = room.name
-                ask_name(target)
+                join_with_name(target)
             end)
         end
     end
@@ -887,7 +900,7 @@ end
 local function require_room(action)
     return function(...)
         if status ~= "on" or not snap then
-            toast("Not in a room. Press the menu key (Alt+s) to join one.")
+            toast("Not in a room. Press " .. opts.menu_key .. " to join one.")
             return
         end
         action(...)
@@ -987,27 +1000,34 @@ local function set_ignore_name(on)
     if on and loaded and user and not user.match then report_file() end
 end
 
+local function set_name(name)
+    if name == "" then return end
+    opts.name, name_known = name, true
+    save_last()
+    toast("Your name: " .. name)
+    send({type = "rename", name = name})
+end
+
 local function my_settings(selected)
+    local items = {
+        {"Name: " .. (name_known and opts.name or "not set"), function()
+            ask("Your name: ", opts.name, set_name, at_top())
+        end},
+        {"Ignore file name: " .. (opts.ignore_name and "on" or "off"), function(i)
+            set_ignore_name(not opts.ignore_name)
+            my_settings(i)
+        end},
+        {"Video offset: " .. offset_text(), function()
+            ask("Offset in seconds, + if your video is ahead (12, -3.5, 1:30): ",
+                opts.offset ~= 0 and (offset_text():gsub(" s$", "")) or nil, set_offset, at_top())
+        end},
+        {"Back", function() menu() end},
+    }
+    local labels = {}
+    for i, item in ipairs(items) do labels[i] = item[1] end
     input.select({
-        prompt = "My settings:", default_item = selected or 1,
-        items = {
-            "Ignore file name: " .. (opts.ignore_name and "on" or "off"),
-            "Video offset: " .. offset_text(),
-            "Back",
-        },
-        submit = function(i)
-            mp.add_timeout(0.05, function()
-                if i == 1 then
-                    set_ignore_name(not opts.ignore_name)
-                    my_settings(1)
-                elseif i == 2 then
-                    ask("Offset in seconds, + if your video is ahead (12, -3.5, 1:30): ",
-                        opts.offset ~= 0 and (offset_text():gsub(" s$", "")) or nil, set_offset, at_top())
-                else
-                    menu()
-                end
-            end)
-        end,
+        prompt = "My settings:", items = labels, default_item = selected or 1,
+        submit = function(i) mp.add_timeout(0.05, function() items[i][2](i) end) end,
     })
 end
 
@@ -1053,7 +1073,7 @@ function menu()
     })
 end
 
-mp.add_key_binding("Alt+s", "menu", menu)
+mp.add_key_binding(opts.menu_key, "menu", menu)
 mp.add_key_binding("Alt+r", "ready", toggle_ready)
 mp.add_key_binding("Alt+c", "chat", say)
 mp.add_key_binding("Alt+p", "force-play", force_play)

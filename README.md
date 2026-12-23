@@ -47,7 +47,7 @@ python mpvsync_server.py --port 8765 --password secret
 (right-click, *Save link as*) and double-click it. For other systems, see
 [installing by hand](#installing-by-hand).
 
-**3. Everyone opens the video**, presses <kbd>Alt</kbd>+<kbd>s</kbd> and chooses
+**3. Everyone opens the video**, presses <kbd>Tab</kbd> and chooses
 *Join a room*. Enter the server as `address:8765`, then pick a room from the list or
 make a new one.
 
@@ -57,15 +57,16 @@ Press play when you're ready. 🍿
 
 | Key | |
 | --- | --- |
-| <kbd>Alt</kbd>+<kbd>s</kbd> | Menu: join, leave and everything below |
+| <kbd>Tab</kbd> | Menu: join, leave and everything below |
 | <kbd>Alt</kbd>+<kbd>r</kbd> | Ready / not ready |
 | <kbd>Alt</kbd>+<kbd>c</kbd> | Chat |
 | <kbd>Alt</kbd>+<kbd>p</kbd> | Play without waiting for the others |
 | <kbd>Alt</kbd>+<kbd>u</kbd> | Show or hide the user list |
 
-Pause, seek and speed keys work as usual. To change a key, add for example
-`F8 script-binding mpvsync/ready` to `input.conf`. The names are `menu`, `ready`,
-`chat`, `force-play` and `panel`.
+Pause, seek and speed keys work as usual. To use another key for the menu, set
+`menu_key` in `mpvsync.conf`. For the others, add for example
+`F8 script-binding mpvsync/ready` to `input.conf`. The names are `ready`, `chat`,
+`force-play` and `panel`.
 
 ## 🍿 How it behaves
 
@@ -90,7 +91,7 @@ Pause, seek and speed keys work as usual. To change a key, add for example
 
 ## 🎛️ Room settings
 
-<kbd>Alt</kbd>+<kbd>s</kbd> → *Room settings*. They apply to everyone in the room,
+<kbd>Tab</kbd> → *Room settings*. They apply to everyone in the room,
 anyone can change them, and they all start out on.
 
 | Setting | When it's off |
@@ -101,9 +102,11 @@ anyone can change them, and they all start out on.
 
 ### My settings
 
-<kbd>Alt</kbd>+<kbd>s</kbd> → *My settings*. These only affect you, and last until
-you close mpv. To keep them, set `ignore_name` and `offset` in `mpvsync.conf`.
+<kbd>Tab</kbd> → *My settings*. These only affect you. The name is
+remembered; the others last until you close mpv, unless you set `ignore_name` and
+`offset` in `mpvsync.conf`.
 
+- **Name.** What the others see. You can change it while you are in a room.
 - **Ignore file name.** Follow the room whatever your file is called.
 - **Video offset.** For a copy with a longer or shorter intro. Type how many seconds
   your video is ahead of the others': `12`, `-3.5` or `1:30`. Only yours moves.
@@ -195,7 +198,7 @@ git config core.hooksPath .githooks
 To try what happens when someone's connection drops, drag a video onto
 [test-client.bat](test-client/test-client.bat) (Windows, needs a copy of this repo).
 It opens a second, muted mpv with the same addon and extra entries in the
-<kbd>Alt</kbd>+<kbd>s</kbd> menu to lose the connection, get it back or crash. Join
+<kbd>Tab</kbd> menu to lose the connection, get it back or crash. Join
 the same room with it and with your normal mpv. It works with any server.
 
 ## 🧪 Tests
