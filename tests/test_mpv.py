@@ -17,6 +17,7 @@ import unittest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SCRIPT = os.path.join(ROOT, "client", "mpvsync.lua")
+TEST_CLIENT = os.path.join(ROOT, "test-client", "config", "scripts", "mpvsync")
 SERVER = os.path.join(ROOT, "server", "mpvsync_server.py")
 MPV = os.environ.get("MPV") or shutil.which("mpv")
 WINDOWS = os.name == "nt"
@@ -62,14 +63,14 @@ class Player:
 
     count = 0
 
-    def __init__(self, folder, port, name, *args, room="Oda ğ"):
+    def __init__(self, folder, port, name, *args, room="Oda ğ", script=SCRIPT):
         Player.count += 1
         path = "mpvsync-test-%d-%d" % (os.getpid(), Player.count)
         path = r"\\.\pipe\%s" % path if WINDOWS else os.path.join(folder, path)
         self.log = os.path.join(folder, "%s-%d.log" % (name, Player.count))
         self.process = subprocess.Popen([
             MPV, "--no-config", "--vo=null", "--ao=null", "--idle", "--no-terminal",
-            "--load-scripts=no", "--script=" + SCRIPT, "--log-file=" + self.log,
+            "--load-scripts=no", "--script=" + script, "--log-file=" + self.log,
             "--script-opts=mpvsync-server=127.0.0.1:%d,mpvsync-room=%s,"
             "mpvsync-name=%s,mpvsync-autoconnect=yes" % (port, room, name),
             "--input-ipc-server=" + path, *args], stdin=subprocess.DEVNULL)
@@ -136,7 +137,7 @@ class MpvTest(unittest.TestCase):
     def setUpClass(cls):
         cls.folder = tempfile.mkdtemp(prefix="mpvsync-")
         cls.videos = {}
-        for name, seconds in (("one", 120), ("two", 120), ("short", 6)):
+        for name, seconds in (("one", 120), ("two", 120), ("short", 6), ("other", 90)):
             path = cls.videos[name] = os.path.join(cls.folder, "vidéo %s.mkv" % name)
             subprocess.run([
                 MPV, "--no-config", "--no-terminal", "--ovc=mpeg4", "--o=" + path,
@@ -295,6 +296,45 @@ class MpvTest(unittest.TestCase):
         self.assertTogether(a, b, 0.1)
         self.assertLess(a.pos, 8)
 
+    def test_offset_and_ignored_file_name(self):
+        a = self.player("Ann", self.videos["one"])
+        self.until(lambda: a.state.get("following"), "follows")
+        b = self.player("Bob", self.videos["other"],
+                        "--script-opts-append=mpvsync-ignore_name=yes",
+                        "--script-opts-append=mpvsync-offset=10")
+        self.until(lambda: b.state.get("following") and a.state["users"] == 2, "follows")
+        self.until(lambda: abs(b.pos - a.pos - 10) < 0.15, "starts at the offset")
+        self.play(a, b)
+
+        def off_by(seconds, tolerance=0.1):
+            self.until(lambda: abs(b.pos - a.pos - seconds) < tolerance, "offset %s" % seconds)
+        time.sleep(1)
+        off_by(10)
+        a.command("seek", 40, "absolute+exact")
+        self.until(lambda: b.pos > 49, "seek arrives with the offset")
+        off_by(10)
+        b.command("seek", 30, "absolute+exact")
+        self.until(lambda: a.pos < 25, "seek is sent without the offset")
+        off_by(10)
+        for typed, seconds in (("-3,5", -3.5), ("+0:05", 5), ("nonsense", 5), ("1:2:x", 5), ("", 0)):
+            b.command("script-message", "mpvsync-offset", typed)
+            time.sleep(0.4)
+            self.assertEqual(b.state["offset"], seconds)
+            off_by(seconds)
+
+        # A video without the intro waits until the others have seen it.
+        a.set("pause", True)
+        self.until(lambda: b.get("pause"), "pause arrives")
+        b.command("script-message", "mpvsync-offset", "-4")
+        a.command("seek", 1, "absolute+exact")
+        self.until(lambda: b.pos < 0.1, "waits at the start")
+        a.set("pause", False)
+        time.sleep(1.5)
+        self.assertGreater(a.pos, 2)
+        self.assertTrue(b.get("pause"))
+        self.until(lambda: not b.get("pause"), "starts later")
+        off_by(-4)
+
     def test_end_of_file_with_keep_open(self):
         a, b = self.pair("--keep-open=yes")
         self.play(a, b)
@@ -344,6 +384,30 @@ class MpvTest(unittest.TestCase):
         network.up.set()
         self.until(lambda: not a.get("pause") and not b.get("pause"), "both continue", 20)
         self.assertLess(a.pos, stopped + 3)
+        self.assertTogether(a, b, 0.1)
+
+    def test_the_test_client(self):
+        a = self.player("Ann", self.videos["one"])
+        self.until(lambda: a.state.get("following"), "follows")
+        b = self.player("Test", self.videos["one"], script=TEST_CLIENT)
+        self.until(lambda: b.state.get("following") and a.state["users"] == 2, "follows")
+        self.play(a, b)
+        b.command("script-message", "mpvsync-test-cut")
+        time.sleep(6)
+        self.assertFalse(a.get("pause"))
+        self.until(lambda: a.get("pause") and b.get("pause"), "both wait", 12)
+        b.command("script-message", "mpvsync-test-restore")
+        self.until(lambda: not a.get("pause") and not b.get("pause"), "both continue", 15)
+        self.assertTogether(a, b, 0.1)
+        b.command("script-message", "mpvsync-test-crash")
+        b.process.wait(5)
+        time.sleep(1)
+        self.assertEqual(a.state["users"], 2)       # nobody told the server
+        self.until(lambda: a.get("pause"), "waits after a crash", 15)
+        b = self.player("Test", self.videos["one"], script=TEST_CLIENT)
+        self.until(lambda: b.state.get("following") and not a.get("pause")
+                   and not b.get("pause"), "both continue after it was opened again")
+        self.assertEqual(a.state["users"], 2)
         self.assertTogether(a, b, 0.1)
 
     def test_goes_on_without_a_lost_connection(self):

@@ -1,2 +1,9 @@
 __pycache__/
 *.pyc
+
+# Test client: written while it runs
+test-client/mpv-path.txt
+test-client/config/*
+!test-client/config/mpv.conf
+!test-client/config/scripts/
+!test-client/config/script-opts/

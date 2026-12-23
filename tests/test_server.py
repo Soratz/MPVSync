@@ -125,6 +125,41 @@ class RoomTest(unittest.TestCase):
         self.room.seen(self.b, {"pos": 900}, 200)      # Bob went on alone
         self.assertEqual(self.room.position(200), 25)
 
+    def test_coming_back_after_a_crash(self):
+        self.start()
+        self.room.lose(self.b, 20)
+        self.assertTrue(self.room.held)
+        back = self.room.join("bob", 30)
+        self.assertEqual([u.name for u in self.room.users.values()], ["Ann", "Bob"])
+        self.open(back, 30)
+        self.assertTrue(back.match and back.ready)
+        self.assertFalse(self.room.held or self.room.paused)
+        self.assertEqual(self.room.position(31), 21)
+
+    def test_coming_back_before_the_crash_is_noticed(self):
+        self.start()
+        self.a.last_seen, self.b.last_seen = 25, 15
+        back = self.room.join("Bob", 20)
+        self.assertEqual(back.name, "Bob (2)")
+        self.open(back, 20)
+        self.room.lose(self.b, 26)
+        self.assertEqual([u.name for u in self.room.users.values()], ["Ann", "Bob"])
+        self.assertFalse(self.room.held)
+
+    def test_two_people_with_the_same_name(self):
+        other = self.room.join("Bob", 0)
+        self.start_all(other)
+        self.b.last_seen = 15                          # both were there at the time
+        self.room.lose(self.b, 26)
+        self.assertEqual(len(self.room.users), 3)
+        self.assertTrue(self.room.held)
+
+    def start_all(self, *others):
+        for user in others:
+            self.open(user)
+            self.room.set_ready(user, {"ready": True}, 0)
+        self.start()
+
     def test_going_on_without_a_lost_user(self):
         self.start()
         self.room.lose(self.b, 20)
@@ -173,6 +208,29 @@ class RoomTest(unittest.TestCase):
         c = self.room.join("Cem", 30)
         self.open(c, 30, name="film.1080p.mkv", duration=6001)
         self.assertTrue(c.match)
+
+    def test_ignoring_the_file_name(self):
+        def load(user, name, now):
+            self.room.set_file(user, {"file": video(name, 5000), "ignore_name": True}, now)
+        self.start()
+        c = self.room.join("Cem", 30)
+        load(c, "other.mkv", 30)
+        self.assertTrue(c.match and c.ready)
+        load(c, "better copy.mkv", 40)                 # doesn't switch the room
+        self.assertEqual((self.room.file["name"], self.room.position(40)), ("Movie.mkv", 40))
+        load(c, "part 2.mkv", 5900)                    # nearly over: the next video
+        self.assertEqual(self.room.file["name"], "part 2.mkv")
+
+    def test_reconnecting_with_an_accepted_file_does_not_switch_the_room(self):
+        self.start()
+        c = self.room.join("Cem", 30)
+        self.open(c, 30, name="other.mkv", duration=100)
+        self.room.accept(c, {}, 30)
+        self.open(c, 40, name="other.mkv", duration=100)
+        self.assertTrue(c.match and self.a.match)
+        self.assertEqual(self.room.file["name"], "Movie.mkv")
+        self.room.use_mine(c, {}, 50)
+        self.assertEqual(self.room.file["name"], "other.mkv")
 
     def test_next_episode_continues_when_everyone_has_it(self):
         self.start()
@@ -273,6 +331,20 @@ class HttpTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(status, 404)
         self.server.sweep(user.last_seen + 2 * srv.EMPTY_ROOM_TTL + 60)
         self.assertEqual(self.server.rooms, {})
+
+    async def test_old_session_ends_when_someone_comes_back(self):
+        old = await self.join("A")
+        user = self.server.sessions[old["token"]][1]
+        user.lost = True
+        new = await self.join("A")
+        self.assertEqual((len(new["users"]), len(self.server.sessions)), (1, 1))
+        self.assertEqual((await self.post("/action", {"token": old["token"], "type": "play"}))[0], 404)
+        self.assertEqual((await self.post("/action", {"token": new["token"], "type": "play"}))[0], 200)
+        user.last_seen -= srv.LOST_AFTER - 1           # crashes, back before it's noticed
+        again = await self.join("A")
+        self.assertEqual(len(again["users"]), 2)
+        self.server.sweep(user.last_seen + srv.LOST_AFTER + 0.5)
+        self.assertEqual(list(self.server.sessions), [again["token"]])
 
     async def test_lost_user_is_waited_for_and_then_removed(self):
         users = []

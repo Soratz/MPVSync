@@ -73,13 +73,15 @@ Pause, seek and speed keys work as usual. To change a key, add for example
 - **Buffering.** If someone's stream stalls, the room waits, up to 30 seconds.
 - **Lost connections.** If someone's connection drops, the room pauses after 10
   seconds and continues when they are back, from where they got stuck. After 5
-  minutes they are removed and the room stays paused.
+  minutes they are removed and the room stays paused. After a crash, join again
+  with the same name to get your place back.
 - **Not waiting.** <kbd>Alt</kbd>+<kbd>p</kbd> goes on without whoever is missing.
 - **Next episode.** When the video changes during playback, the room continues
   once everyone who was watching has the new one open.
 - **Different files.** Files match by name or size. Someone who just opened a file
   also matches by length, so different releases usually work. Otherwise you are
   not synced, and the menu offers *Sync anyway* or *Use my file* (for the whole room).
+  See also [my settings](#my-settings).
 - **Privacy.** The server and the room see your chosen name, the file's name,
   length and size, and your position. For streams the title is sent, not the URL.
 
@@ -93,6 +95,15 @@ anyone can change them, and they all start out on.
 | Ready check | Anyone can start playback right away |
 | Wait for lost connections | The others keep watching when someone's connection drops |
 | Wait for buffering | The others keep watching when someone's stream stalls |
+
+### My settings
+
+<kbd>Alt</kbd>+<kbd>s</kbd> → *My settings*. These only affect you, and last until
+you close mpv. To keep them, set `ignore_name` and `offset` in `mpvsync.conf`.
+
+- **Ignore file name.** Follow the room whatever your file is called.
+- **Video offset.** For a copy with a longer or shorter intro. Type how many seconds
+  your video is ahead of the others': `12`, `-3.5` or `1:30`. Only yours moves.
 
 ## 📦 The addon
 
@@ -143,10 +154,12 @@ script-message mpvsync-join <room> [name] [server]
 script-message mpvsync-leave
 script-message mpvsync-ready [no]
 script-message mpvsync-chat <text>
+script-message mpvsync-offset <seconds>
+script-message mpvsync-ignore-name [no]
 ```
 
 The `user-data/mpvsync` property holds `status`, `room`, `ready`, `users`,
-`following` and `waiting`.
+`following`, `waiting` and `offset`.
 
 ## 🏷️ Versions
 
@@ -156,6 +169,14 @@ to `1.0.<number of commits>`. Turn it on once after cloning:
 ```sh
 git config core.hooksPath .githooks
 ```
+
+## 🔧 Test client
+
+To try what happens when someone's connection drops, drag a video onto
+[test-client.bat](test-client/test-client.bat) (Windows, needs a copy of this repo).
+It opens a second, muted mpv with the same addon and extra entries in the
+<kbd>Alt</kbd>+<kbd>s</kbd> menu to lose the connection, get it back or crash. Join
+the same room with it and with your normal mpv. It works with any server.
 
 ## 🧪 Tests
 

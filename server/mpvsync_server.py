@@ -28,7 +28,7 @@ import ssl
 import time
 from collections import deque
 
-VERSION = "1.0.6"         # set by .githooks/pre-commit
+VERSION = "1.0.7"         # set by .githooks/pre-commit
 
 POLL_SECONDS = 25        # how long /poll waits before it answers "nothing new"
 LOST_AFTER = 10          # clients send a heartbeat every 5 s
@@ -116,7 +116,9 @@ def clock(seconds):
 class User:
     def __init__(self, uid, name, now):
         self.id = uid
-        self.name = name
+        self.name = name              # unique in the room, e.g. "Bob (2)"
+        self.asked_name = name
+        self.joined = now
         self.token = secrets.token_urlsafe(24)
         self.last_seen = now
         self.ready = False
@@ -220,6 +222,17 @@ class Room:
     # -- membership
 
     def join(self, name, now):
+        # Someone whose player crashed comes back as a new session. They take their
+        # old place, or the room would go on waiting for the player that crashed.
+        for user in self.users.values():
+            if user.lost and user.asked_name.casefold() == name.casefold():
+                user.token = secrets.token_urlsafe(24)
+                user.last_seen = user.joined = now
+                user.lost = user.skipped = user.match = user.ready = False
+                user.file = None
+                self.say(user, "info", "is back")
+                self.refresh(now)
+                return user
         if len(self.users) >= MAX_USERS:
             raise ApiError(403, "This room is full")
         taken = {u.name.casefold() for u in self.users.values()}
@@ -227,6 +240,7 @@ class Room:
         while unique.casefold() in taken:
             unique, n = "%s (%d)" % (name, n), n + 1
         user = User(self.next_uid, unique, now)
+        user.asked_name = name
         self.next_uid += 1
         self.users[user.id] = user
         self.say(user, "info", "joined")
@@ -244,6 +258,16 @@ class Room:
 
     def lose(self, user, now):
         """Nothing was heard from `user` for LOST_AFTER seconds."""
+        for other in self.users.values():
+            if other.joined > user.last_seen and not other.lost \
+                    and other.asked_name.casefold() == user.asked_name.casefold():
+                # They came back before the old player was noticed to be gone.
+                del self.users[user.id]
+                self.carry.discard(user.id)
+                other.name = user.name
+                self.bump()
+                self.refresh(now)
+                return
         user.lost = True
         user.buffering_since = None
         self.say(user, "info", "lost connection")
@@ -364,7 +388,7 @@ class Room:
 
     def set_file(self, user, data, now):
         new = clean_file(data.get("file"))
-        was_synced = user.match
+        previous, was_synced = user.file, user.match
         user.file = new
         user.buffering_since = None
         if new is None:
@@ -373,7 +397,13 @@ class Room:
             self.refresh(now)
             return
         others = any(u.match for u in self.users.values() if u is not user)
-        if self.file and same_file(new, self.file, by_duration=not was_synced):
+        length = self.file["duration"] if self.file else 0
+        # With "ignore file name" any file counts as the room's video, except when it
+        # was nearly over: then this is the next one.
+        ignore_name = data.get("ignore_name") is True and not (
+            was_synced and length and self.position(now) > length * 0.9)
+        if self.file and (ignore_name or (was_synced and new == previous)
+                          or same_file(new, self.file, by_duration=not was_synced)):
             ended = (was_synced and self.file["duration"] > 10
                      and self.position(now) >= self.file["duration"] - 1)
             if ended:                 # opened again after it finished
@@ -427,7 +457,8 @@ class Room:
             self.follow(user, now)
 
     def use_mine(self, user, data, now):
-        if user.file and not user.match:
+        if user.file and not (user.match and self.file
+                              and same_file(user.file, self.file, by_duration=False)):
             self.switch(user, data, now)
 
     # -- everything else
@@ -559,6 +590,9 @@ class Server:
                     raise ApiError(503, "The server is full")
                 room = self.rooms[key] = Room(room_name, now)
             user = room.join(name, now)
+            # Their session from before a crash, if they had one.
+            for token in [t for t, (_, u) in self.sessions.items() if u is user]:
+                del self.sessions[token]
             self.sessions[user.token] = (room, user)
             log.info("%s joined %s", user.name, room.name)
         return dict(room.snapshot(user, now), token=user.token)
@@ -609,6 +643,8 @@ class Server:
                     self.drop(room, user, now, timed_out=True)
                 elif silent > LOST_AFTER and not user.lost:
                     room.lose(user, now)
+                    if user.id not in room.users:
+                        del self.sessions[user.token]
             room.refresh(now)
             if not room.users and now - room.empty_since > EMPTY_ROOM_TTL:
                 del self.rooms[key]

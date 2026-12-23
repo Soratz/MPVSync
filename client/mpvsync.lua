@@ -8,7 +8,7 @@
 -- open and returns when something in the room changes; another (/action) is made
 -- whenever this user does something. Each reply is a full snapshot of the room.
 
-local VERSION = "1.0.6"   -- set by .githooks/pre-commit
+local VERSION = "1.0.7"   -- set by .githooks/pre-commit
 
 local mp = require "mp"
 local msg = require "mp.msg"
@@ -27,6 +27,8 @@ local opts = {
     font_size = 20,
     soft_sync = true,     -- fix small differences by changing speed up to 5%
     hard_sync = 1,        -- jump if further off than this many seconds
+    ignore_name = false,  -- follow the room whatever the file is called
+    offset = 0,           -- seconds this video is ahead of the room's
     curl = "curl",
 }
 require("mp.options").read_options(opts, "mpvsync")
@@ -62,6 +64,7 @@ local applied_rev
 local own_seek            -- target of a seek made by this script
 local seek_seen           -- when a seek started that hasn't landed yet
 local last_hard = 0
+local early = false       -- waiting for the room to reach the start of this video
 local far_off = 0         -- checks in a row that found the player too far off
 local buffering = false
 local warned_file
@@ -193,12 +196,21 @@ local function room_paused()
     return snap.play.paused or snap.play.held
 end
 
+-- The offset is applied where positions come from and go to the server, so
+-- everything else works with positions in this player's video.
+local function shared_position()
+    local pos = mp.get_property_number("time-pos")
+    return pos and math.max(0, pos - opts.offset)
+end
+
+-- Where this player should be. Below 0 if its video has yet to start.
 local function room_position()
     local play = snap.play
     local pos = play.pos
     if not room_paused() then
         pos = pos + math.max(0, (server_now() or play.at) - play.at) * play.speed
     end
+    pos = pos + opts.offset
     local duration = mp.get_property_number("duration")
     if duration then pos = math.min(pos, duration) end
     return pos
@@ -234,8 +246,8 @@ local function set_speed(value)
 end
 
 local function jump(pos)
-    own_seek = pos
-    mp.commandv("seek", ("%.3f"):format(pos), "absolute+exact")
+    own_seek = math.max(0, pos)
+    mp.commandv("seek", ("%.3f"):format(own_seek), "absolute+exact")
 end
 
 -- Make the player do what the room does.
@@ -248,12 +260,21 @@ local function follow_room()
     if action_pending() then return end
     local play = snap.play
     local paused = room_paused()
+    if not paused and room_position() < 0 then
+        paused = true
+        if not early then
+            early = true
+            toast(("Your video starts in %d s"):format(math.ceil(-room_position() / play.speed)))
+        end
+    else
+        early = false
+    end
 
     if play.rev ~= applied_rev then
         applied_rev = play.rev
         correction = 1
         local pos = mp.get_property_number("time-pos")
-        local target = room_position()
+        local target = math.max(0, room_position())
         if not pos or math.abs(pos - target) > (paused and 0.1 or 0.3) then jump(target) end
     end
     set_speed(play.speed * correction)
@@ -308,7 +329,7 @@ local function publish()
     end
     mp.set_property_native("user-data/mpvsync", {
         status = status, room = snap and snap.room or "", ready = ready, users = total,
-        following = following(), waiting = snap ~= nil and snap.play.waiting,
+        following = following(), offset = opts.offset, waiting = snap ~= nil and snap.play.waiting,
     })
 end
 
@@ -417,14 +438,14 @@ function poll()
 end
 
 local function with_position(action)
-    action.pos = mp.get_property_number("time-pos")
+    action.pos = shared_position()
     action.at = server_now()
     return action
 end
 
 local function heartbeat()
     if status == "on" and not inflight and #queue == 0 then
-        send({type = "status", pos = mp.get_property_number("time-pos"), buffering = buffering})
+        send({type = "status", pos = shared_position(), buffering = buffering})
     end
 end
 
@@ -437,11 +458,14 @@ local function report_file()
         name = mp.get_property("media-title", name):gsub("[?&].*", "")
     end
     reported = true
-    send(with_position({
-        type = "file", paused = paused_before,
+    local action = with_position({
+        type = "file", paused = paused_before, ignore_name = opts.ignore_name,
         file = {name = name, duration = mp.get_property_number("duration"),
                 size = mp.get_property_number("file-size")},
-    }))
+    })
+    -- A video opened from the start starts the room from the start, with any offset.
+    if mp.get_property_number("time-pos", 0) < 1 then action.pos = 0 end
+    send(action)
 end
 
 local function disconnect(quiet)
@@ -467,7 +491,7 @@ function connect()
     if status ~= "lost" then status = "connecting" end
     render()
     request("/join", {room = opts.room, name = opts.name, password = opts.password, token = token,
-            pos = loaded and mp.get_property_number("time-pos") or nil}, 15,
+            pos = loaded and shared_position() or nil}, 15,
         function(reply, err, info)
             if not reply then
                 if info == 401 then
@@ -548,9 +572,9 @@ mp.observe_property("idle-active", "bool", function(_, idle)
 end)
 
 local function user_paused(paused)
-    if paused or snap.play.held and not snap.play.paused then
-        -- While the room waits for someone's buffer the player is paused already,
-        -- so the pause key arrives here as "unpause".
+    if paused or not snap.play.paused then
+        -- While the room waits for someone, or for the start of this video, the
+        -- player is paused already, so the pause key arrives here as "unpause".
         set_pause(true)
         send(with_position({type = "pause"}))
         return
@@ -593,7 +617,7 @@ mp.observe_property("paused-for-cache", "bool", function(_, waiting)
     mp.add_timeout(value and 0.3 or 0, function()
         if (mp.get_property_bool("paused-for-cache") == true) ~= value or buffering == value then return end
         buffering = value
-        send({type = "status", pos = mp.get_property_number("time-pos"), buffering = buffering})
+        send({type = "status", pos = shared_position(), buffering = buffering})
     end)
 end)
 
@@ -604,6 +628,7 @@ mp.add_periodic_timer(0.5, function()
     end
     pause_if_cut_off()
     if status ~= "on" then return end
+    if early then follow_room() end
     correct_drift()
     -- A few quick heartbeats after joining, to measure the server's clock.
     beats = beats + 1
@@ -845,6 +870,73 @@ local function room_settings(selected)
     })
 end
 
+-- "12", "+12.5", "-3,5" or "-1:30" in seconds, nil if it is something else.
+local function parse_offset(text)
+    local sign, rest = text:gsub("%s", ""):gsub(",", "."):match("^([+-]?)(.*)$")
+    if rest == "" and sign == "" then return 0 end
+    local seconds, parts = 0, 0
+    for part in (rest .. ":"):gmatch("([^:]*):") do
+        parts = parts + 1
+        if not part:find("^%d*%.?%d*$") or not part:find("%d") then return nil end
+        seconds = seconds * 60 + tonumber(part)
+    end
+    if parts > 3 or seconds > 86400 then return nil end
+    return sign == "-" and -seconds or seconds
+end
+
+local function offset_text()
+    if opts.offset == 0 then return "0 s" end
+    return (("%+.3f"):format(opts.offset):gsub("%.?0+$", "")) .. " s"
+end
+
+local function set_offset(text)
+    local value = parse_offset(text)
+    if not value then
+        toast("That's not an offset. Type seconds or minutes:seconds, e.g. 12.5 or -1:30", "error")
+        return
+    end
+    opts.offset = value
+    toast("Video offset: " .. offset_text())
+    applied_rev, early = nil, false
+    if following() and not action_pending() then
+        -- Also move by less than what is normally left alone.
+        applied_rev = snap.play.rev
+        jump(room_position())
+        follow_room()
+    end
+end
+
+local function set_ignore_name(on)
+    opts.ignore_name = on
+    toast("Ignore file name: " .. (on and "on" or "off"))
+    local user = me()
+    if on and loaded and user and not user.match then report_file() end
+end
+
+local function my_settings(selected)
+    input.select({
+        prompt = "My settings:", default_item = selected or 1,
+        items = {
+            "Ignore file name: " .. (opts.ignore_name and "on" or "off"),
+            "Video offset: " .. offset_text(),
+            "Back",
+        },
+        submit = function(i)
+            mp.add_timeout(0.05, function()
+                if i == 1 then
+                    set_ignore_name(not opts.ignore_name)
+                    my_settings(1)
+                elseif i == 2 then
+                    ask("Offset in seconds, + if your video is ahead (12, -3.5, 1:30): ",
+                        opts.offset ~= 0 and (offset_text():gsub(" s$", "")) or nil, set_offset, at_top())
+                else
+                    menu()
+                end
+            end)
+        end,
+    })
+end
+
 function menu()
     local items = {}
     local function add(label, action) items[#items + 1] = {label = label, action = action} end
@@ -855,6 +947,7 @@ function menu()
         else
             add("Join a room", join_dialog)
         end
+        add("My settings", my_settings)
     else
         local user = me()
         if status == "on" and user then
@@ -863,10 +956,13 @@ function menu()
             if room_paused() then add("Play anyway", force_play) end
             if user.file and not user.match then
                 add("Sync anyway", function() send({type = "accept"}) end)
+            end
+            if user.file and snap.file and user.file ~= snap.file.name then
                 add("Use my file", function() send(with_position({type = "use_mine"})) end)
             end
             if snap.settings then add("Room settings", room_settings) end
         end
+        add("My settings", my_settings)
         add("Switch room", join_dialog)
         add("Leave room", function() disconnect() end)
     end
@@ -897,6 +993,8 @@ mp.register_script_message("mpvsync-join", function(room, name, server)
     join()
 end)
 mp.register_script_message("mpvsync-leave", function() disconnect() end)
+mp.register_script_message("mpvsync-offset", function(text) set_offset(text or "") end)
+mp.register_script_message("mpvsync-ignore-name", function(value) set_ignore_name(value ~= "no") end)
 mp.register_script_message("mpvsync-chat", require_room(function(text)
     if text and text ~= "" then send({type = "chat", text = text}) end
 end))
