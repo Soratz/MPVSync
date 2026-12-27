@@ -8,7 +8,7 @@ set "MPV="
 if exist "%HERE%mpv-path.txt" set /p MPV=<"%HERE%mpv-path.txt"
 if defined MPV if exist "%MPV%" goto :start
 set "MPV="
-for /f "delims=" %%M in ('where mpv.exe 2^>nul') do if not defined MPV set "MPV=%%M"
+for /f "delims=" %%M in ('where $PATH:mpv.exe 2^>nul') do if not defined MPV set "MPV=%%M"
 if defined MPV goto :start
 
 :ask

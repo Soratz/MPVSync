@@ -8,7 +8,7 @@
 -- open and returns when something in the room changes; another (/action) is made
 -- whenever this user does something. Each reply is a full snapshot of the room.
 
-local VERSION = "1.0.13"   -- set by .githooks/pre-commit
+local VERSION = "1.0.14"   -- set by .githooks/pre-commit
 
 local mp = require "mp"
 local msg = require "mp.msg"
@@ -34,6 +34,14 @@ local opts = {
     curl = "curl",
 }
 require("mp.options").read_options(opts, "mpvsync")
+
+-- Given just a name, Windows would also run a curl.exe that lies in the current
+-- folder, which is often that of the video. Use the one that comes with Windows.
+local on_windows = package.config:sub(1, 1) == "\\"
+if on_windows and not opts.curl:find("[/\\]") then
+    opts.curl = (os.getenv("SystemRoot") or "C:\\Windows") .. "\\System32\\"
+        .. opts.curl:gsub("%.[eE][xX][eE]$", "") .. ".exe"
+end
 
 local HEARTBEAT = 5
 local LOST_AFTER = 10     -- as in the server: the others pause after this much silence
@@ -123,13 +131,70 @@ local function curl_args(server, path, body, timeout, discard_output)
     }
     if discard_output then
         args[#args + 1] = "-o"
-        args[#args + 1] = package.config:sub(1, 1) == "\\" and "NUL" or "/dev/null"
+        args[#args + 1] = on_windows and "NUL" or "/dev/null"
     else
         args[#args + 1] = "-w"
         args[#args + 1] = "\\n%{http_code} %{time_pretransfer} %{time_starttransfer} %{time_total}"
     end
     return args
 end
+
+-- Replies come from another computer, so nothing about them is taken for granted.
+
+-- Without control characters, which could do things in a terminal.
+local function clean(value)
+    if type(value) == "string" then return (value:gsub("%c", " ")) end
+    if type(value) ~= "table" then return value end
+    local copy = {}
+    for k, v in pairs(value) do copy[k] = clean(v) end
+    return copy
+end
+
+local function all(list, check)
+    if type(list) ~= "table" then return false end
+    for _, item in ipairs(list) do
+        if type(item) ~= "table" or not check(item) then return false end
+    end
+    return true
+end
+
+local function is(kind, ...)
+    for i = 1, select("#", ...) do
+        if type((select(i, ...))) ~= kind then return false end
+    end
+    return true
+end
+
+local function is_snapshot(s)
+    local play, file = s.play, s.file
+    return is("number", s.v, s.now, s.me) and is("string", s.room) and is("table", play)
+        and is("number", play.rev, play.pos, play.at, play.speed)
+        and play.speed >= 0.01 and play.speed <= 100
+        and is("boolean", play.paused, play.held, play.gate, play.waiting)
+        and (file == nil or is("table", file) and is("string", file.name))
+        and (s.settings == nil or is("table", s.settings))
+        and (s.bookmarks == nil or is("number", s.bookmarks))
+        and all(s.users, function(u)
+            return is("number", u.id) and is("string", u.name) and (u.file == nil or is("string", u.file))
+        end)
+        and all(s.events, function(e)
+            return is("number", e.id) and is("string", e.kind, e.name, e.text)
+        end)
+end
+
+local valid_reply = {
+    ["/join"] = function(r) return is("string", r.token) and is_snapshot(r) end,
+    ["/action"] = is_snapshot,
+    ["/poll"] = is_snapshot,
+    ["/rooms"] = function(r)
+        return all(r.rooms, function(room) return is("string", room.name) and is("number", room.users) end)
+    end,
+    ["/bookmarks"] = function(r)
+        return all(r.bookmarks, function(b)
+            return is("number", b.id, b.pos) and is("string", b.text, b.name, b.file)
+        end)
+    end,
+}
 
 -- callback(reply, nil, timing) or callback(nil, error, http_code)
 -- With `server` it is a question to that server, apart from the current session.
@@ -156,9 +221,10 @@ local function request(path, body, timeout, callback, server)
             return
         end
         if not server then last_reply, gave_notice = received, false end
-        local reply = utils.parse_json(text)
-        if code ~= 200 or type(reply) ~= "table" then
-            callback(nil, type(reply) == "table" and reply.error
+        local reply = clean(utils.parse_json(text))
+        if code ~= 200 or type(reply) ~= "table" or not valid_reply[path](reply) then
+            local reason = code ~= 200 and type(reply) == "table" and reply.error
+            callback(nil, type(reason) == "string" and reason
                 or ("not an MPVSync server (HTTP " .. code .. ")"), code)
             return
         end
@@ -571,7 +637,8 @@ function connect()
                         opts.password = password
                         connect()
                     end)
-                elseif info and info >= 400 and info < 500 then
+                elseif info and info >= 400 and info < 500
+                    and not (info == 429 and status == "lost") then
                     status, token, snap = "off", nil, nil
                     toast("Could not join: " .. err, "error")
                 elseif status == "connecting" then
@@ -939,7 +1006,7 @@ local function list_rooms(target)
     local slow = mp.add_timeout(1, function() toast("Connecting to " .. target.server .. "…") end)
     request("/rooms", {password = target.password}, 10, function(reply, err, code)
         slow:kill()
-        if reply and type(reply.rooms) == "table" and input.select then
+        if reply and input.select then
             choose_room(target, reply.rooms)
         elseif reply or code == 404 then
             ask_room(target)   -- the server or mpv is too old for a list

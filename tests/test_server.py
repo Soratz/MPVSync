@@ -4,6 +4,7 @@ import asyncio
 import json
 import os
 import sys
+import time
 import unittest
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "server"))
@@ -315,6 +316,73 @@ class HttpTest(unittest.IsolatedAsyncioTestCase):
         for password in ("no", None, 5):
             status, _ = await self.post("/join", {"room": "R", "name": "A", "password": password})
             self.assertEqual(status, 401)
+
+    async def test_password_guessing_is_limited(self):
+        async def guess(password, sender="203.0.113.7"):
+            body = json.dumps({"password": password}).encode()
+            reply = await self.raw(
+                b"POST /rooms HTTP/1.1\r\nContent-Type: application/json\r\n"
+                b"X-Forwarded-For: 1.1.1.1, %s\r\nContent-Length: %d\r\n\r\n%s"
+                % (sender.encode(), len(body), body))
+            return int(reply.split()[1])
+        for _ in range(20):
+            self.assertEqual(await guess(""), 401)     # asking isn't guessing
+        for _ in range(srv.WRONG_PASSWORDS[0]):
+            self.assertEqual(await guess("no"), 401)
+        self.assertEqual(await guess("pässword"), 429)
+        self.assertEqual(await guess("pässword", "203.0.113.8"), 200)
+        self.server.sweep(time.monotonic() + srv.WRONG_PASSWORDS[1] + 1)
+        self.assertEqual(await guess("pässword"), 200)
+
+    async def test_flooding_is_limited(self):
+        self.server.actions.seconds = self.server.joins.seconds = 3600   # however slow this is
+        a = await self.join("A")
+        codes = [(await self.post("/action", {"token": a["token"], "type": "chat", "text": "x"}))[0]
+                 for _ in range(srv.ACTIONS[0] + 1)]
+        self.assertEqual((codes[-2], codes[-1]), (200, 429))
+        with self.assertRaises(srv.ApiError):
+            for i in range(srv.JOINS[0] + 1):
+                await self.server.join({"room": "r%d" % i, "name": "x", "password": "pässword"}, "9.9.9.9")
+        self.assertLessEqual(len(self.server.rooms), srv.JOINS[0] + 1)
+
+    async def test_limits_do_not_affect_reconnecting(self):
+        join = {"room": "R", "name": "A", "password": "pässword"}
+        token = (await self.server.join(join, "1.1.1.1"))["token"]
+        for _ in range(srv.JOINS[0] * 2):              # a very bad connection
+            reply = await self.server.join(dict(join, token=token), "1.1.1.1")
+            self.assertEqual((reply["token"], len(reply["users"])), (token, 1))
+        for _ in range(srv.WRONG_PASSWORDS[0]):        # someone else on the new network
+            with self.assertRaises(srv.ApiError):
+                await self.server.join(dict(join, password="no"), "2.2.2.2")
+        reply = await self.server.join(dict(join, token=token), "2.2.2.2")
+        self.assertEqual((reply["token"], len(reply["users"])), (token, 1))
+        with self.assertRaises(srv.ApiError):          # a made up session doesn't help
+            await self.server.join(dict(join, token="x"), "2.2.2.2")
+        with self.assertRaises(srv.ApiError):          # nor a real one in another room
+            await self.server.join(dict(join, token=token, room="S"), "2.2.2.2")
+        with self.assertRaises(srv.ApiError):
+            for i in range(srv.JOINS[0] + 1):
+                await self.server.join(dict(join, token=token, room="S%d" % i), "3.3.3.3")
+
+    async def test_connections_are_limited(self):
+        self.server.max_connections = 5
+        idle = [await asyncio.open_connection("127.0.0.1", self.port) for _ in range(5)]
+        await asyncio.sleep(0.1)
+        with self.assertRaises((OSError, IndexError)):
+            (await self.raw(b"GET / HTTP/1.1\r\n\r\n")).split()[1]
+        for _, writer in idle:
+            writer.close()
+        await asyncio.sleep(0.2)
+        self.assertIn(b" 200 ", await self.raw(b"GET / HTTP/1.1\r\n\r\n"))
+        self.assertEqual(self.server.connections, {})
+
+    def test_addresses(self):
+        self.assertEqual(srv.network("::ffff:9.8.7.6"), "9.8.7.6")
+        self.assertEqual(srv.network("2001:db8::1"), srv.network("2001:db8::2"))
+        self.assertNotEqual(srv.network("2001:db8::1"), srv.network("2001:db8:0:1::1"))
+        self.assertEqual(srv.network("::1"), srv.LOCAL)
+        # Only a proxy on this machine is believed.
+        self.assertEqual(srv.sender("9.8.7.6", {"x-forwarded-for": "1.2.3.4"}), "9.8.7.6")
 
     async def test_poll_returns_when_something_happens(self):
         a = await self.join("A")

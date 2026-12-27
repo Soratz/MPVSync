@@ -163,6 +163,14 @@ a VPN such as ZeroTier, Tailscale or WireGuard.
 > reverse proxy with HTTPS that allows requests to stay open for 30 seconds.
 > Everyone then enters `https://your.host` as the server.
 
+Without a password, anyone who finds the server can see, join and control every room.
+Use a long one. `MPVSYNC_PASSWORD` keeps it out of the list of running programs. Everyone
+who knows it has the same rights in every room.
+
+To make attacks harder, the server blocks an address for 10 minutes after 10 wrong
+passwords, and limits connections, joins and actions. Behind a reverse proxy it needs
+the `X-Forwarded-For` header for that, and the proxy has to run on the same machine.
+
 Rooms are created when someone joins and are kept in memory only. An empty room
 remembers its position and is deleted 15 minutes after the last person left; change
 that with `--room-timeout <minutes>`.

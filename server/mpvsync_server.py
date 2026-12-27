@@ -14,13 +14,14 @@ Clients send JSON over HTTP:
     POST /rooms   list the rooms
     POST /bookmarks  list the bookmarks in the room
 
-Every reply but the lists is a full snapshot of the room, so a client that misses an update
-only has to ask again.
+Every reply but the lists is a full snapshot of the room, so a client that misses
+an update only has to ask again.
 """
 
 import argparse
 import asyncio
 import hmac
+import ipaddress
 import json
 import logging
 import math
@@ -30,7 +31,7 @@ import ssl
 import time
 from collections import deque
 
-VERSION = "1.0.13"         # set by .githooks/pre-commit
+VERSION = "1.0.14"         # set by .githooks/pre-commit
 
 POLL_SECONDS = 25        # how long /poll waits before it answers "nothing new"
 LOST_AFTER = 10          # clients send a heartbeat every 5 s
@@ -45,6 +46,12 @@ MAX_LISTED = 200
 MAX_USERS = 50
 MAX_EVENTS = 50
 MAX_BOOKMARKS = 200
+MAX_CONNECTIONS = 4000   # in total, less if the system allows fewer open files
+MAX_PER_ADDRESS = 100    # connections; a user needs two
+# (how many, in how many seconds)
+WRONG_PASSWORDS = (10, 600)      # per address
+JOINS = (30, 60)                 # per address
+ACTIONS = (250, 5)               # per user
 
 log = logging.getLogger("mpvsync")
 
@@ -113,6 +120,55 @@ def clock(seconds):
     seconds = int(seconds)
     h, m, s = seconds // 3600, seconds // 60 % 60, seconds % 60
     return "%d:%02d:%02d" % (h, m, s) if h else "%d:%02d" % (m, s)
+
+
+# -------------------------------------------------------------------- limits
+
+LOCAL = "local"
+
+
+def network(address):
+    """What counts as one address: an IPv4 address or an IPv6 /64 network."""
+    try:
+        ip = ipaddress.ip_address(address.partition("%")[0])
+    except ValueError:
+        return None
+    if ip.version == 6 and ip.ipv4_mapped:
+        ip = ip.ipv4_mapped
+    if ip.is_loopback:
+        return LOCAL
+    return str(ip) if ip.version == 4 else str(ipaddress.ip_network((ip, 64), strict=False))
+
+
+def sender(peer, headers):
+    """Who sent a request. A reverse proxy on this machine says so in a header."""
+    if peer == LOCAL:
+        return network(headers.get("x-forwarded-for", "").split(",")[-1].strip()) or LOCAL
+    return peer
+
+
+class Limiter:
+    """Counts events per key in time windows."""
+
+    def __init__(self, limit, seconds):
+        self.limit = limit
+        self.seconds = seconds
+        self.windows = {}             # key -> [count, end]
+
+    def wait(self, key, now):
+        """Seconds until `key` may go on, 0 if it may now."""
+        count, end = self.windows.get(key, (0, 0))
+        return end - now if count >= self.limit and now < end else 0
+
+    def hit(self, key, now):
+        window = self.windows.get(key)
+        if window is None or now >= window[1]:
+            window = self.windows[key] = [0, now + self.seconds]
+        window[0] += 1
+
+    def sweep(self, now):
+        for key in [k for k, w in self.windows.items() if now >= w[1]]:
+            del self.windows[key]
 
 
 # --------------------------------------------------------------------- rooms
@@ -598,6 +654,11 @@ class Server:
         self.room_ttl = room_ttl
         self.rooms = {}
         self.sessions = {}            # token -> (room, user)
+        self.wrong_passwords = Limiter(*WRONG_PASSWORDS)
+        self.joins = Limiter(*JOINS)
+        self.actions = Limiter(*ACTIONS)
+        self.connections = {}         # address -> open connections
+        self.max_connections = MAX_CONNECTIONS
 
     def session(self, data):
         token = data.get("token")
@@ -607,24 +668,30 @@ class Server:
         found[0].seen(found[1], data, time.monotonic())
         return found
 
-    def check_password(self, data):
+    def check_password(self, data, address):
+        if not self.password:
+            return
+        now = time.monotonic()
+        wait = self.wrong_passwords.wait(address, now)
+        if wait:
+            raise ApiError(429, "Too many wrong passwords. Try again in %d minutes."
+                           % math.ceil(wait / 60))
         password = data.get("password")
         password = password if isinstance(password, str) else ""
-        if self.password and not hmac.compare_digest(
+        if not hmac.compare_digest(
                 password.encode("utf-8", "replace"), self.password.encode("utf-8")):
+            if password:              # the addon first asks without one
+                self.wrong_passwords.hit(address, now)
             raise ApiError(401, "Wrong password")
 
-    async def list_rooms(self, data):
-        self.check_password(data)
+    async def list_rooms(self, data, address):
+        self.check_password(data, address)
         rooms = [{"name": r.name, "users": len(r.users)} for r in self.rooms.values()]
         rooms.sort(key=lambda r: (-r["users"], r["name"].casefold()))
         return {"rooms": rooms[:MAX_LISTED]}
 
-    async def join(self, data):
-        self.check_password(data)
+    async def join(self, data, address):
         name, room_name = text(data.get("name"), 32), text(data.get("room"), 64)
-        if not name or not room_name:
-            raise ApiError(400, "A room and a name are required")
         now = time.monotonic()
         key = room_name.casefold()
         room = self.rooms.get(key)
@@ -632,9 +699,18 @@ class Server:
         old = data.get("token")
         found = self.sessions.get(old) if isinstance(old, str) else None
         if found and found[0] is room:
+            # Back in the same room. They gave the password before, and the limits
+            # don't apply, so a bad connection or a new address locks nobody out.
             user = found[1]
             room.seen(user, data, now)
         else:
+            self.check_password(data, address)
+            if not name or not room_name:
+                raise ApiError(400, "A room and a name are required")
+            if address != LOCAL:
+                if self.joins.wait(address, now):
+                    raise ApiError(429, "Too many attempts. Try again in a minute.")
+                self.joins.hit(address, now)
             if room is None:
                 if len(self.rooms) >= MAX_ROOMS:
                     raise ApiError(503, "The server is full")
@@ -647,9 +723,12 @@ class Server:
             log.info("%s joined %s", user.name, room.name)
         return dict(room.snapshot(user, now), token=user.token, version=VERSION)
 
-    async def action(self, data):
+    async def action(self, data, address):
         room, user = self.session(data)
         now = time.monotonic()
+        if self.actions.wait(user.token, now):
+            raise ApiError(429, "Too fast")
+        self.actions.hit(user.token, now)
         kind = data.get("type")
         if kind == "leave":
             self.drop(room, user, now)
@@ -660,11 +739,11 @@ class Server:
         handler(room, user, data, now)
         return room.snapshot(user, now)
 
-    async def list_bookmarks(self, data):
+    async def list_bookmarks(self, data, address):
         room, _ = self.session(data)
         return {"bookmarks": sorted(room.bookmarks, key=lambda b: b["pos"])}
 
-    async def poll(self, data):
+    async def poll(self, data, address):
         room, user = self.session(data)
         if data.get("since") == room.version:
             try:
@@ -689,6 +768,8 @@ class Server:
                 log.exception("housekeeping failed")
 
     def sweep(self, now):
+        for limiter in (self.wrong_passwords, self.joins, self.actions):
+            limiter.sweep(now)
         for key, room in list(self.rooms.items()):
             for user in list(room.users.values()):
                 silent = now - user.last_seen
@@ -706,7 +787,7 @@ class Server:
 
     # -- HTTP
 
-    async def respond(self, method, path, headers, reader):
+    async def respond(self, method, path, headers, reader, address):
         """Read the rest of one request. Returns (status, body)."""
         if path == "/" and method == "GET":
             return 200, {"mpvsync": VERSION}
@@ -733,9 +814,23 @@ class Server:
             raise ApiError(400, "Invalid JSON")
         if not isinstance(data, dict):
             raise ApiError(400, "Expected a JSON object")
-        return 200, await handler(data)
+        return 200, await handler(data, address)
 
     async def handle(self, reader, writer):
+        peer = network((writer.get_extra_info("peername") or ("",))[0])
+        if sum(self.connections.values()) >= self.max_connections or (
+                peer != LOCAL and self.connections.get(peer, 0) >= MAX_PER_ADDRESS):
+            writer.transport.abort()
+            return
+        self.connections[peer] = self.connections.get(peer, 0) + 1
+        try:
+            await self.serve(reader, writer, peer)
+        finally:
+            self.connections[peer] -= 1
+            if not self.connections[peer]:
+                del self.connections[peer]
+
+    async def serve(self, reader, writer, peer):
         try:
             head = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), 10)
             lines = head.decode("latin-1").split("\r\n")
@@ -748,7 +843,8 @@ class Server:
                 if len(parts) != 3:
                     raise ApiError(400, "Bad request")
                 status, reply = await self.respond(
-                    parts[0], parts[1].partition("?")[0], headers, reader)
+                    parts[0], parts[1].partition("?")[0], headers, reader,
+                    sender(peer, headers))
             except ApiError as e:
                 status, reply = e.status, {"error": e.message}
             except (asyncio.IncompleteReadError, asyncio.TimeoutError):
@@ -770,13 +866,31 @@ class Server:
         finally:
             writer.close()
             try:
-                await writer.wait_closed()
+                await asyncio.wait_for(writer.wait_closed(), 10)
             except (OSError, asyncio.TimeoutError):
-                pass
+                writer.transport.abort()
 
     async def start(self, host=None, port=8765, tls=None):
         return await asyncio.start_server(
             self.handle, host, port, ssl=tls, limit=MAX_HEADERS)
+
+
+def open_files():
+    """Raise the limit on open files as far as allowed. Returns it."""
+    try:
+        import resource
+    except ImportError:               # Windows has no such limit
+        return MAX_CONNECTIONS * 2
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    wanted = MAX_CONNECTIONS + 100
+    if hard != resource.RLIM_INFINITY:
+        wanted = min(wanted, hard)
+    if soft != resource.RLIM_INFINITY and soft < wanted:
+        try:
+            resource.setrlimit(resource.RLIMIT_NOFILE, (wanted, hard))
+        except (ValueError, OSError):
+            wanted = soft
+    return wanted
 
 
 async def run(args):
@@ -785,10 +899,14 @@ async def run(args):
         tls = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH)
         tls.load_cert_chain(args.cert, args.key)
     server = Server(args.password, args.room_timeout * 60)
+    server.max_connections = max(10, min(MAX_CONNECTIONS, open_files() - 50))
     listener = await server.start(args.host or None, args.port, tls)
     log.info("MPVSync %s listening on port %d (%s, %s)", VERSION, args.port,
              "TLS" if tls else "no TLS",
              "password set" if args.password else "no password")
+    if not args.password:
+        log.warning("Anyone who can reach this server can see and join every room. "
+                    "Set a password with --password or MPVSYNC_PASSWORD.")
     cleaner = asyncio.ensure_future(server.housekeeping())
     try:
         async with listener:
