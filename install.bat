@@ -28,8 +28,11 @@ if exist "%TARGET%\script-opts\mpvsync.conf" goto :done
 call :get mpvsync.conf "%TARGET%\script-opts\mpvsync.conf" || goto :failed
 
 :done
+set "VERSION="
+for /f tokens^=2^ delims^=^" %%V in ('findstr /b /c:"local VERSION" "%TARGET%\scripts\mpvsync.lua"') do set "VERSION=%%V"
 echo.
-echo Done. Restart mpv, open a video and press Tab to join a room.
+if defined VERSION echo Installed MPVSync %VERSION%
+echo Restart mpv, open a video and press Tab to join a room.
 echo.
 pause
 exit /b 0
