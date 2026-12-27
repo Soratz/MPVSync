@@ -116,9 +116,11 @@ if has_input and input.select then
             add("TEST: Lose connection for 5 seconds", function() cut(5) end)
             add("TEST: Lose connection for 20 seconds", function() cut(20) end)
         end
-        add("TEST: Crash (close without saying goodbye)", crash)
+        -- The spaces make mpv fit the menu to this item, see open_menu in the addon.
+        add("TEST: Crash (close without saying goodbye)" .. (" "):rep(100), crash)
 
         local count, submit = #args.items, args.submit
+        for i, item in ipairs(args.items) do args.items[i] = item:gsub("%s+$", "") end
         for _, item in ipairs(own) do args.items[#args.items + 1] = item.label end
         args.submit = function(i)
             if i > count then own[i - count].action() else submit(i) end

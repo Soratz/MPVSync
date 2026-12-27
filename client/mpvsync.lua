@@ -8,7 +8,7 @@
 -- open and returns when something in the room changes; another (/action) is made
 -- whenever this user does something. Each reply is a full snapshot of the room.
 
-local VERSION = "1.0.15"   -- set by .githooks/pre-commit
+local VERSION = "1.0.16"   -- set by .githooks/pre-commit
 
 local mp = require "mp"
 local msg = require "mp.msg"
@@ -897,6 +897,33 @@ local function at_top()
     }
 end
 
+local ruler = mp.create_osd_overlay("ass-events")
+ruler.compute_bounds, ruler.hidden = true, true
+ruler.res_x, ruler.res_y = 1280, 720
+
+-- mpv makes a menu as wide as the item with the most characters, and cuts off items
+-- that have fewer but wider ones. Trailing spaces, which take no room, make sure that
+-- the item with the most characters is the widest one.
+local function open_menu(args)
+    local function measure(text)
+        ruler.data = "{\\fs10\\q2}" .. escape(text)
+        local bounds = ruler:update()
+        return bounds and bounds.x0 and bounds.x1 - bounds.x0 or 0
+    end
+    -- If the title is wider than all items, mpv gets it right: it counts it with 9
+    -- characters to type in, and a counter like 1/20 for long lists.
+    local title = args.prompt .. ("a"):rep(9) .. (#args.items > 9 and "00/00" or "")
+    local widest, width, most = nil, measure(title), #title + 10
+    for i, item in ipairs(args.items) do
+        local item_width = measure(item)
+        if item_width > width then widest, width = i, item_width end
+        most = math.max(most, #item)
+    end
+    ruler:remove()
+    if widest then args.items[widest] = args.items[widest] .. (" "):rep(most) end
+    input.select(args)
+end
+
 local function ask(prompt, default, callback, placement)
     if not has_input then
         toast("This needs mpv 0.38 or newer. Use script-opts/mpvsync.conf instead.", "error")
@@ -1056,7 +1083,7 @@ local function choose_room(target, rooms)
     add("Other server", function() choose_server() end)
     local labels = {}
     for i, item in ipairs(items) do labels[i] = item.label end
-    input.select({
+    open_menu({
         prompt = "Rooms:", items = labels,
         submit = function(i) mp.add_timeout(0.05, items[i].action) end,
     })
@@ -1209,7 +1236,7 @@ local function choose_bookmark(bookmarks, deleting)
         end
     end
     for _, item in ipairs(extra) do labels[#labels + 1] = item[1] end
-    input.select({
+    open_menu({
         prompt = deleting and "Delete which one?" or "Go to bookmark (everyone):", items = labels,
         submit = function(i)
             mp.add_timeout(0.05, function()
@@ -1283,7 +1310,7 @@ local function room_settings(selected)
         labels[i] = setting[2] .. ": " .. (snap.settings[setting[1]] and "on" or "off")
     end
     labels[#labels + 1] = "Back"
-    input.select({
+    open_menu({
         prompt = "Room settings:", items = labels, default_item = selected or 1,
         submit = function(i)
             local setting = setting_names[i]
@@ -1375,7 +1402,7 @@ local function my_settings(selected)
     }
     local labels = {}
     for i, item in ipairs(items) do labels[i] = item[1] end
-    input.select({
+    open_menu({
         prompt = "My settings:", items = labels, default_item = selected or 1,
         submit = function(i) mp.add_timeout(0.05, function() items[i][2](i) end) end,
     })
@@ -1421,7 +1448,7 @@ function menu()
     end
     local labels = {}
     for i, item in ipairs(items) do labels[i] = item.label end
-    input.select({
+    open_menu({
         prompt = "MPVSync " .. VERSION .. ":", items = labels,
         submit = function(i) mp.add_timeout(0.05, items[i].action) end,
     })
