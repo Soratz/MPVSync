@@ -8,7 +8,7 @@
 -- open and returns when something in the room changes; another (/action) is made
 -- whenever this user does something. Each reply is a full snapshot of the room.
 
-local VERSION = "1.0.14"   -- set by .githooks/pre-commit
+local VERSION = "1.0.15"   -- set by .githooks/pre-commit
 
 local mp = require "mp"
 local msg = require "mp.msg"
@@ -20,6 +20,7 @@ local opts = {
     room = "",
     name = "",
     password = "",
+    remember_password = true, -- save a key for the server, never the password
     autoconnect = false,  -- join at startup (needs server, room and name)
     menu_key = "TAB",
     bookmark_button = true,   -- button in mpv's control bar
@@ -183,7 +184,9 @@ local function is_snapshot(s)
 end
 
 local valid_reply = {
-    ["/join"] = function(r) return is("string", r.token) and is_snapshot(r) end,
+    ["/join"] = function(r)
+        return is("string", r.token) and (r.key == nil or is("string", r.key)) and is_snapshot(r)
+    end,
     ["/action"] = is_snapshot,
     ["/poll"] = is_snapshot,
     ["/rooms"] = function(r)
@@ -619,17 +622,23 @@ local function check_version(version)
     end
 end
 
-local ask_password, show_button
+local ask_password, show_button, saved_key, save_key
 
 function connect()
     stop_requests()
     if status ~= "lost" then status = "connecting" end
     render()
-    request("/join", {room = opts.room, name = opts.name, password = opts.password, token = token,
+    local key = saved_key(opts.server)
+    request("/join", {room = opts.room, name = opts.name, token = token,
+            key = key, password = not key and opts.password or nil,
             pos = loaded and shared_position() or nil}, 15,
         function(reply, err, info)
             if not reply then
-                if info == 401 then
+                if info == 401 and key then
+                    -- Too old, or the password was changed. Try without it.
+                    save_key(opts.server, nil)
+                    connect()
+                elseif info == 401 then
                     status = "off"
                     token, snap = nil, nil
                     render()
@@ -657,6 +666,7 @@ function connect()
             measure_clock(reply, info)
             if status == "lost" then toast("Reconnected")
             else toast(("Joined “%s” as %s"):format(reply.room, opts.name)) end
+            if reply.key then save_key(opts.server, reply.key) end
             check_version(reply.version)
             status, token, snap = "on", reply.token, nil
             retry_delay, beats, applied_rev = 1, 0, nil
@@ -910,11 +920,62 @@ local saved_path = mp.get_property("options/config") ~= "no"
 
 local name_known = true   -- false if it's only a guess
 
-local function load_last()
+local function read_saved()
     local file = saved_path and io.open(saved_path, "r")
-    local last = file and utils.parse_json(file:read("*a") or "")
+    local saved = file and utils.parse_json(file:read("*a") or "")
     if file then file:close() end
-    last = type(last) == "table" and last or {}
+    saved = type(saved) == "table" and saved or {}
+    if type(saved.keys) ~= "table" then saved.keys = {} end
+    return saved
+end
+
+-- Reads the file again before writing, as another mpv may have changed it.
+local function update_saved(change)
+    if not saved_path then return end
+    local saved = read_saved()
+    change(saved)
+    if next(saved.keys) == nil then saved.keys = nil end
+    local file = io.open(saved_path, "w")
+    if not file then return end
+    file:write((utils.format_json(saved)))
+    file:close()
+    if saved.keys and not on_windows then
+        -- On Windows only the user can read this folder anyway.
+        mp.command_native({name = "subprocess", args = {"chmod", "600", saved_path},
+            playback_only = false, capture_stdout = true, capture_stderr = true})
+    end
+end
+
+local latest_key = {}     -- in case remembering is turned on later
+local refused_keys = {}   -- not to be tried again, even if the file can't be changed
+
+local function remembers()
+    return opts.remember_password and read_saved().remember ~= false
+end
+
+function saved_key(server)
+    local key = read_saved().keys[base_url(server)]
+    return type(key) == "string" and not refused_keys[key] and remembers() and key or nil
+end
+
+function save_key(server, key)
+    if not key then refused_keys[saved_key(server) or ""] = true end
+    latest_key = {server = server, key = key}
+    if key and not remembers() then return end
+    update_saved(function(saved) saved.keys[base_url(server)] = key end)
+end
+
+local function set_remember(on)
+    update_saved(function(saved)
+        saved.remember = on
+        saved.keys = {}
+    end)
+    if on and latest_key.key then save_key(latest_key.server, latest_key.key) end
+    toast("Remember password: " .. (on and "on" or "off"))
+end
+
+local function load_last()
+    local last = read_saved()
     for _, key in ipairs({"server", "room", "name"}) do
         if opts[key] == "" and type(last[key]) == "string" then opts[key] = last[key] end
     end
@@ -925,10 +986,9 @@ local function load_last()
 end
 
 local function save_last()
-    local file = saved_path and io.open(saved_path, "w")
-    if not file then return end
-    file:write((utils.format_json({server = opts.server, room = opts.room, name = opts.name})))
-    file:close()
+    update_saved(function(saved)
+        saved.server, saved.room, saved.name = opts.server, opts.room, opts.name
+    end)
 end
 
 -- `target` may have a server, password, room and name; the rest stays as it is.
@@ -1004,12 +1064,17 @@ end
 
 local function list_rooms(target)
     local slow = mp.add_timeout(1, function() toast("Connecting to " .. target.server .. "…") end)
-    request("/rooms", {password = target.password}, 10, function(reply, err, code)
+    local key = saved_key(target.server)
+    local body = {key = key, password = not key and target.password or nil}
+    request("/rooms", body, 10, function(reply, err, code)
         slow:kill()
         if reply and input.select then
             choose_room(target, reply.rooms)
         elseif reply or code == 404 then
             ask_room(target)   -- the server or mpv is too old for a list
+        elseif code == 401 and key then
+            save_key(target.server, nil)
+            list_rooms(target)
         elseif code == 401 then
             ask_password(target.password ~= "", function(password)
                 target.password = password
@@ -1297,6 +1362,14 @@ local function my_settings(selected)
         {"Video offset: " .. offset_text(), function()
             ask("Offset in seconds, + if your video is ahead (12, -3.5, 1:30): ",
                 opts.offset ~= 0 and (offset_text():gsub(" s$", "")) or nil, set_offset, at_top())
+        end},
+        {"Remember password: " .. (remembers() and "on" or "off"), function(i)
+            if opts.remember_password then
+                set_remember(not remembers())
+            else
+                toast("Turned off in mpvsync.conf")
+            end
+            my_settings(i)
         end},
         {"Back", function() menu() end},
     }

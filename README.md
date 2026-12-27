@@ -40,7 +40,7 @@ Play, pause, seek and speed are shared, and it starts when everyone is ready.
 **1. One person starts the server** ([server/mpvsync_server.py](server/mpvsync_server.py)):
 
 ```sh
-python mpvsync_server.py --port 8765 --password secret
+python mpvsync_server.py --port 8765 --password choose-your-own
 ```
 
 **2. Everyone installs the addon.** On Windows, download
@@ -118,13 +118,17 @@ anyone can change them, and they all start out on.
 ### My settings
 
 <kbd>Tab</kbd> → *My settings*. These only affect you. The name is
-remembered; the others last until you close mpv, unless you set `ignore_name` and
+remembered, and so is whether to remember passwords; the others last until you close mpv, unless you set `ignore_name` and
 `offset` in `mpvsync.conf`.
 
 - **Name.** What the others see. You can change it while you are in a room.
 - **Ignore file name.** Follow the room whatever your file is called.
 - **Video offset.** For a copy with a longer or shorter intro. Type how many seconds
   your video is ahead of the others': `12`, `-3.5` or `1:30`. Only yours moves.
+- **Remember password.** After you joined once, the server doesn't ask again. What gets
+  saved is a key for that server, not the password. The key can't be turned back into the
+  password, but whoever copies it can join until the password is changed. It expires if you
+  don't use it for 90 days. Turning this off deletes all saved keys.
 
 ## 📦 The addon
 
@@ -165,7 +169,8 @@ a VPN such as ZeroTier, Tailscale or WireGuard.
 
 Without a password, anyone who finds the server can see, join and control every room.
 Use a long one. `MPVSYNC_PASSWORD` keeps it out of the list of running programs. Everyone
-who knows it has the same rights in every room.
+who knows it has the same rights in every room. Changing the password also locks out
+everyone whose addon remembered the old one.
 
 To make attacks harder, the server blocks an address for 10 minutes after 10 wrong
 passwords, and limits connections, joins and actions. Behind a reverse proxy it needs

@@ -63,13 +63,13 @@ class Player:
 
     count = 0
 
-    def __init__(self, folder, port, name, *args, room="Oda ğ", script=SCRIPT):
+    def __init__(self, folder, port, name, *args, room="Oda ğ", script=SCRIPT, config=None):
         Player.count += 1
         path = "mpvsync-test-%d-%d" % (os.getpid(), Player.count)
         path = r"\\.\pipe\%s" % path if WINDOWS else os.path.join(folder, path)
         self.log = os.path.join(folder, "%s-%d.log" % (name, Player.count))
         self.process = subprocess.Popen([
-            MPV, "--no-config", "--vo=null", "--ao=null", "--idle", "--no-terminal",
+            MPV, "--config-dir=" + config if config else "--no-config", "--vo=null", "--ao=null", "--idle", "--no-terminal",
             "--load-scripts=no", "--script=" + script, "--log-file=" + self.log,
             "--script-opts=mpvsync-server=127.0.0.1:%d,mpvsync-room=%s,"
             "mpvsync-name=%s,mpvsync-autoconnect=yes" % (port, room, name),
@@ -155,9 +155,9 @@ class MpvTest(unittest.TestCase):
         self.start_server()
         self.addCleanup(lambda: self.server.kill() or self.server.wait())
 
-    def start_server(self):
+    def start_server(self, *args):
         self.server = subprocess.Popen(
-            [sys.executable, SERVER, "--port", str(self.port), "--host", "127.0.0.1"],
+            [sys.executable, SERVER, "--port", str(self.port), "--host", "127.0.0.1", *args],
             stderr=subprocess.DEVNULL)
 
     def player(self, name, *args, port=None, **kw):
@@ -434,6 +434,44 @@ class MpvTest(unittest.TestCase):
         network.up.set()
         self.until(lambda: not b.get("pause"), "the lost player is back", 20)
         self.assertTogether(a, b, 0.1)
+
+    def test_password_is_remembered_without_saving_it(self):
+        def restart_server(password):
+            self.server.kill()
+            self.server.wait()
+            self.start_server("--password", password)
+            time.sleep(1.5)
+
+        def join(*args):
+            return self.player("Ann", self.videos["one"], *args, config=config)
+
+        def saved():
+            with open(os.path.join(config, "mpvsync-last.json"), encoding="utf-8") as file:
+                return file.read()
+        config = tempfile.mkdtemp(dir=self.folder)
+        restart_server("correct-horse")
+        a = join("--script-opts-append=mpvsync-password=correct-horse")
+        self.until(lambda: a.state.get("following"), "joins with the password")
+        a.close()
+        self.assertIn('"keys"', saved())
+        self.assertNotIn("correct-horse", saved())
+
+        restart_server("correct-horse")
+        a = join()
+        self.until(lambda: a.state.get("following"), "joins without the password")
+        a.close()
+
+        restart_server("changed")
+        a = join()
+        self.until(lambda: a.state.get("status") == "off", "is asked for the new password")
+        self.assertNotIn('"keys"', saved())
+        a.close()
+
+        a = join("--script-opts-append=mpvsync-password=changed",
+                 "--script-opts-append=mpvsync-remember_password=no")
+        self.until(lambda: a.state.get("following"), "joins")
+        a.close()
+        self.assertNotIn('"keys"', saved())
 
     def test_server_restart(self):
         a, b = self.pair()

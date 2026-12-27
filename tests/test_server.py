@@ -334,6 +334,30 @@ class HttpTest(unittest.IsolatedAsyncioTestCase):
         self.server.sweep(time.monotonic() + srv.WRONG_PASSWORDS[1] + 1)
         self.assertEqual(await guess("pässword"), 200)
 
+    async def test_key_instead_of_the_password(self):
+        join = {"room": "R", "name": "A"}
+        reply = await self.server.join(dict(join, password="pässword"), "1.1.1.1")
+        key = reply["key"]
+        self.assertNotIn("key", await self.server.join(dict(join, token=reply["token"]), "1.1.1.1"))
+        self.assertNotIn(key, json.dumps(self.server.rooms["r"].snapshot(
+            self.server.sessions[reply["token"]][1], 0)))
+        self.assertNotEqual((await self.server.join(dict(join, key=key), "1.1.1.1"))["key"], key)
+        await self.server.list_rooms({"key": key}, "1.1.1.1")
+
+        again = srv.Server("pässword")                 # after a restart
+        await again.join(dict(join, key=key), "1.1.1.1")
+        date, number, signature = key.split(".")
+        later = "%d" % (int(date) + 1)
+        for bad in (key[:-1], key + "0", ".".join([later, number, signature]), signature, "", "ş",
+                    "..", ".", "x" * 9999, None, 5, [], srv.Keys("other").make(time.time()),
+                    self.server.keys.make(time.time() - srv.KEY_DAYS * 86400 - 1)):
+            with self.assertRaises(srv.ApiError) as caught:
+                await self.server.join(dict(join, key=bad), "1.1.1.1")
+            self.assertEqual(caught.exception.status, 401)
+        with self.assertRaises(srv.ApiError):          # after the password changed
+            await srv.Server("new").join(dict(join, key=key), "1.1.1.1")
+        self.assertNotIn("key", await srv.Server("").join(join, "1.1.1.1"))
+
     async def test_flooding_is_limited(self):
         self.server.actions.seconds = self.server.joins.seconds = 3600   # however slow this is
         a = await self.join("A")

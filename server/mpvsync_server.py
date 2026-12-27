@@ -3,7 +3,7 @@
 
 One file, standard library only, Python 3.8+.
 
-    python mpvsync_server.py --port 8765 --password secret
+    python mpvsync_server.py --port 8765 --password choose-your-own
 
 The server owns the state of each room (position, paused, speed, who is ready).
 Clients send JSON over HTTP:
@@ -20,6 +20,7 @@ an update only has to ask again.
 
 import argparse
 import asyncio
+import hashlib
 import hmac
 import ipaddress
 import json
@@ -31,7 +32,7 @@ import ssl
 import time
 from collections import deque
 
-VERSION = "1.0.14"         # set by .githooks/pre-commit
+VERSION = "1.0.15"         # set by .githooks/pre-commit
 
 POLL_SECONDS = 25        # how long /poll waits before it answers "nothing new"
 LOST_AFTER = 10          # clients send a heartbeat every 5 s
@@ -52,6 +53,7 @@ MAX_PER_ADDRESS = 100    # connections; a user needs two
 WRONG_PASSWORDS = (10, 600)      # per address
 JOINS = (30, 60)                 # per address
 ACTIONS = (250, 5)               # per user
+KEY_DAYS = 90            # how long an addon may stay away without the password
 
 log = logging.getLogger("mpvsync")
 
@@ -169,6 +171,35 @@ class Limiter:
     def sweep(self, now):
         for key in [k for k, w in self.windows.items() if now >= w[1]]:
             del self.windows[key]
+
+
+class Keys:
+    """Keys that addons save instead of the password.
+
+    A key is a random number and a date, signed with a secret made from the
+    password. The server stores nothing: keys survive a restart, and all of them
+    stop working when the password changes. Making the secret is slow on purpose,
+    so that a stolen key is of little use for guessing the password.
+    """
+
+    def __init__(self, password):
+        self.secret = hashlib.pbkdf2_hmac(
+            "sha256", password.encode("utf-8", "replace"), b"mpvsync key", 600000)
+
+    def sign(self, text):
+        return hmac.new(self.secret, text.encode("ascii"), hashlib.sha256).hexdigest()
+
+    def make(self, today):
+        text = "%d.%s" % (today + KEY_DAYS * 86400, secrets.token_hex(8))
+        return text + "." + self.sign(text)
+
+    def valid(self, key, today):
+        if not isinstance(key, str) or len(key) > 200 or not key.isascii():
+            return False
+        text, _, signature = key.rpartition(".")
+        if not hmac.compare_digest(signature, self.sign(text)):
+            return False
+        return int(text.partition(".")[0]) > today
 
 
 # --------------------------------------------------------------------- rooms
@@ -651,6 +682,7 @@ class Room:
 class Server:
     def __init__(self, password="", room_ttl=EMPTY_ROOM_TTL):
         self.password = password
+        self.keys = Keys(password) if password else None
         self.room_ttl = room_ttl
         self.rooms = {}
         self.sessions = {}            # token -> (room, user)
@@ -669,7 +701,7 @@ class Server:
         return found
 
     def check_password(self, data, address):
-        if not self.password:
+        if not self.password or self.keys.valid(data.get("key"), time.time()):
             return
         now = time.monotonic()
         wait = self.wrong_passwords.wait(address, now)
@@ -693,8 +725,9 @@ class Server:
     async def join(self, data, address):
         name, room_name = text(data.get("name"), 32), text(data.get("room"), 64)
         now = time.monotonic()
-        key = room_name.casefold()
-        room = self.rooms.get(key)
+        room_key = room_name.casefold()
+        room = self.rooms.get(room_key)
+        reply = {"version": VERSION}
 
         old = data.get("token")
         found = self.sessions.get(old) if isinstance(old, str) else None
@@ -714,14 +747,16 @@ class Server:
             if room is None:
                 if len(self.rooms) >= MAX_ROOMS:
                     raise ApiError(503, "The server is full")
-                room = self.rooms[key] = Room(room_name, now)
+                room = self.rooms[room_key] = Room(room_name, now)
             user = room.join(name, now)
             # Their session from before a crash, if they had one.
             for token in [t for t, (_, u) in self.sessions.items() if u is user]:
                 del self.sessions[token]
             self.sessions[user.token] = (room, user)
             log.info("%s joined %s", user.name, room.name)
-        return dict(room.snapshot(user, now), token=user.token, version=VERSION)
+            if self.keys:
+                reply["key"] = self.keys.make(time.time())
+        return dict(room.snapshot(user, now), token=user.token, **reply)
 
     async def action(self, data, address):
         room, user = self.session(data)
